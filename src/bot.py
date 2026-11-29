@@ -12,6 +12,7 @@
 - پنل مدیریت دو ادمینه (از متغیر ADMIN_IDS)
 - سرور Healthcheck داخلی برای اجرای رایگان روی Render.com
 """
+import asyncio
 import html
 import logging
 import os
@@ -1043,6 +1044,13 @@ async def post_init(application) -> None:
 def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("❌ متغیر محیطی BOT_TOKEN تنظیم نشده است!")
+
+    # تنظیم صریح event loop برای سازگاری با Python 3.14 و نسخه‌های جدید Render
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
 
     # سرور Healthcheck برای Render.com
     start_health_server(PORT)
