@@ -10,6 +10,7 @@ from telegram import (
 BTN_MY_LINK = "🔗 لینک ناشناس من"
 BTN_SETTINGS = "⚙️ تنظیمات"
 BTN_STATS = "📊 آمار من"
+BTN_SUPPORT = "💬 ارتباط با پشتیبان"
 BTN_HELP = "❓ راهنما"
 BTN_ADMIN = "🛡 پنل مدیریت"
 
@@ -18,7 +19,8 @@ def main_keyboard(is_admin: bool) -> ReplyKeyboardMarkup:
     """کیبورد دائمی پایین صفحه (دکمه پنل مدیریت فقط برای ادمین‌ها)"""
     buttons = [
         [KeyboardButton(BTN_MY_LINK), KeyboardButton(BTN_SETTINGS)],
-        [KeyboardButton(BTN_STATS), KeyboardButton(BTN_HELP)],
+        [KeyboardButton(BTN_STATS), KeyboardButton(BTN_SUPPORT)],
+        [KeyboardButton(BTN_HELP)],
     ]
     if is_admin:
         buttons.append([KeyboardButton(BTN_ADMIN)])
@@ -89,6 +91,14 @@ def report_user_action_keyboard(user_id: int) -> InlineKeyboardMarkup:
     """دکمه شیشه‌ای زیر گزارش‌ها برای مدیریت سریع دسترسی کاربر"""
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("⚙️ مدیریت و تغییر دسترسی این کاربر", callback_data=f"admin:user:{user_id}")],
+    ])
+
+
+def support_admin_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    """دکمه‌های شیشه‌ای زیر پیام‌های پشتیبانی برای ادمین‌ها"""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("↩️ پاسخ به این پیام کاربر", callback_data=f"support:reply:{user_id}")],
+        [InlineKeyboardButton("⚙️ مدیریت و دسترسی کاربر", callback_data=f"admin:user:{user_id}")],
     ])
 
 

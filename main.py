@@ -1,4 +1,5 @@
 """نقطه ورود اصلی ربات تلگرام پیام‌رسان ناشناس"""
+import asyncio
 import os
 import sys
 
@@ -7,6 +8,12 @@ _SRC = os.path.join(_ROOT, "src")
 for _p in (_SRC, _ROOT):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+
+try:
+    asyncio.get_event_loop()
+except RuntimeError:
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
 
 from bot import main
 

@@ -43,10 +43,12 @@ from config import ADMIN_IDS, BOT_TOKEN, DATABASE_PATH, PORT, is_admin
 from database import Database
 from keyboards import (
     BTN_ADMIN,
+    BTN_SUPPORT,
     BTN_HELP,
     BTN_MY_LINK,
     BTN_SETTINGS,
     BTN_STATS,
+    BTN_SUPPORT,
     admin_keyboard,
     admin_user_keyboard,
     admin_users_keyboard,
@@ -60,6 +62,7 @@ from keyboards import (
     message_actions_keyboard,
     report_user_action_keyboard,
     settings_keyboard,
+    support_admin_keyboard,
 )
 from texts import (
     ADMIN_MENU_TEXT,
@@ -103,6 +106,7 @@ from texts import (
     REPORT_BAN,
     REPORT_BLOCK,
     REPORT_FIRST_USER,
+    REPORT_INTERACTION,
     REPORT_LINK_RESET,
     REPORT_MESSAGE_HEADER,
     REPORT_NEW_USER,
@@ -118,6 +122,12 @@ from texts import (
     SETTINGS_TEXT,
     START_TEXT,
     STATS_TEXT,
+    SUPPORT_ADMIN_HEADER,
+    SUPPORT_PROMPT,
+    SUPPORT_REPLY_PROMPT,
+    SUPPORT_REPLY_SENT,
+    SUPPORT_SENT_OK,
+    SUPPORT_USER_REPLY_HEADER,
     UNBAN_OK,
     UNBLOCKED_ALL_OK,
     UNKNOWN_COMMAND,
@@ -209,13 +219,30 @@ def build_header(sender_row: dict, receiver_perm: int, is_reply: bool) -> str:
 
 
 async def forward_message(context, sender_row, receiver_row, message, is_reply=False) -> bool:
-    """ارسال پیام به گیرنده با هدر مناسب بر اساس سطح دسترسی او"""
+    """ارسال پیام به گیرنده بر اساس سطح دسترسی او"""
     receiver_id = receiver_row["user_id"]
     sender_id = sender_row["user_id"]
     perm = receiver_row["permission_level"]
 
-    header = build_header(sender_row, perm, is_reply)
     keyboard = message_actions_keyboard(sender_id, show_profile=(perm >= 2))
+
+    # در سطح دسترسی ۱ و ۲ (افشای هویت و پیشرفته):
+    # پیام مستقیماً و عادی به صورت Forward تلگرام ارسال می‌شود تا هویت و پیام فرستنده آشکار باشد
+    if perm >= 1:
+        try:
+            await message.forward(chat_id=receiver_id)
+            await context.bot.send_message(
+                chat_id=receiver_id,
+                text="💬 برای پاسخ یا مدیریت فرستنده:",
+                reply_markup=keyboard,
+            )
+            await db.log_message(sender_id, receiver_id, message_type(message))
+            return True
+        except Exception as exc:
+            logger.warning("Failed to direct forward message to %s: %s", receiver_id, exc)
+            return False
+
+    header = build_header(sender_row, perm, is_reply)
 
     try:
         if message.text:
@@ -309,13 +336,36 @@ async def forward_message(context, sender_row, receiver_row, message, is_reply=F
 
 
 def clear_states(context) -> None:
-    for key in ("target_user_id", "reply_to", "editing_welcome", "broadcasting", "finding_user"):
+    for key in ("target_user_id", "reply_to", "editing_welcome", "broadcasting", "finding_user", "contacting_support", "replying_support"):
         context.user_data.pop(key, None)
 
 
 # ---------------------------------------------------------------------------
 # گزارش‌گیری برای ادمین‌ها (قابل روشن/خاموش کردن از پنل مدیریت)
 # ---------------------------------------------------------------------------
+async def report_bot_interaction(context, user_row: dict, user_msg: str, bot_reply: str) -> None:
+    """گزارش پیام‌های متفرقه کاربر و پاسخ داده‌شده توسط ربات به ادمین‌ها"""
+    if not await is_reporting_enabled():
+        return
+    # پیام‌های خود ادمین‌ها به عنوان تعامل گزارش نشود تا اسپم نشود
+    if is_admin(user_row["user_id"]):
+        return
+    text = REPORT_INTERACTION.format(
+        name=esc(full_name(user_row)),
+        user_id=user_row["user_id"],
+        user_msg=esc(user_msg[:500]),
+        bot_reply=esc(bot_reply[:800]),
+    )
+    kb = report_user_action_keyboard(user_row["user_id"])
+    for admin_id in ADMIN_IDS:
+        try:
+            await context.bot.send_message(
+                chat_id=admin_id, text=text, parse_mode=ParseMode.HTML, reply_markup=kb
+            )
+        except Exception:
+            pass
+
+
 async def is_reporting_enabled() -> bool:
     return (await db.get_setting("reporting_enabled", "0")) == "1"
 
@@ -489,6 +539,16 @@ async def show_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def show_support(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    clear_states(context)
+    context.user_data["contacting_support"] = True
+    await update.message.reply_text(
+        SUPPORT_PROMPT,
+        parse_mode=ParseMode.HTML,
+        reply_markup=cancel_keyboard(),
+    )
+
+
 async def show_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     uid = update.effective_user.id
     if not is_admin(uid):
@@ -510,6 +570,7 @@ BUTTON_ACTIONS = {
     BTN_MY_LINK: show_link,
     BTN_SETTINGS: show_settings,
     BTN_STATS: show_stats,
+    BTN_SUPPORT: show_support,
     BTN_HELP: show_help,
     BTN_ADMIN: show_admin_menu,
 }
@@ -641,10 +702,56 @@ async def content_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
+    # حالت ارسال پیام به پشتیبانی توسط کاربر
+    if user_data.get("contacting_support"):
+        user_data.pop("contacting_support", None)
+        sender_row = await db.get_user_by_id(update.effective_user.id)
+        header = SUPPORT_ADMIN_HEADER.format(
+            name=esc(full_name(sender_row)),
+            user_id=sender_row["user_id"],
+            username=f"@{sender_row['username']}" if sender_row.get("username") else "—",
+            contact=contact_link(sender_row),
+        )
+        kb = support_admin_keyboard(sender_row["user_id"])
+        for aid in ADMIN_IDS:
+            try:
+                await context.bot.send_message(
+                    chat_id=aid, text=header, parse_mode=ParseMode.HTML, reply_markup=kb
+                )
+                await message.copy(chat_id=aid)
+            except Exception:
+                pass
+        await message.reply_text(SUPPORT_SENT_OK)
+        await report_bot_interaction(
+            context, sender_row, f"[پیام پشتیبانی] {message.text or message_type(message)}", SUPPORT_SENT_OK
+        )
+        return
+
+    # حالت پاسخ ادمین به پیام پشتیبانی کاربر
+    if user_data.get("replying_support"):
+        target_uid = user_data.pop("replying_support")
+        try:
+            await context.bot.send_message(
+                chat_id=target_uid,
+                text=SUPPORT_USER_REPLY_HEADER,
+                parse_mode=ParseMode.HTML,
+            )
+            await message.copy(chat_id=target_uid)
+            await message.reply_text(SUPPORT_REPLY_SENT)
+        except Exception as exc:
+            await message.reply_text(f"⚠️ ارسال پاسخ به کاربر ناموفق بود: {exc}")
+        return
+
     # دکمه‌های کیبورد دائمی پایین صفحه
     if message.text and message.text in BUTTON_ACTIONS:
         clear_states(context)
         await BUTTON_ACTIONS[message.text](update, context)
+        # گزارش تعامل کلیک دکمه به ادمین
+        user_row = await db.get_user_by_id(update.effective_user.id)
+        if user_row:
+            await report_bot_interaction(
+                context, user_row, f"کلیک روی دکمه «{message.text}»", "نمایش بخش مربوطه"
+            )
         return
 
     # پاسخ به پیام دریافتی
@@ -657,7 +764,12 @@ async def content_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await deliver(update, context, user_data["target_user_id"], is_reply=False)
         return
 
+    # پیام متفرقه بدون مقصد (مثلاً چت عادی کاربر با ربات)
     await message.reply_text(ERR_NO_TARGET, parse_mode=ParseMode.HTML)
+    user_row = await db.get_user_by_id(update.effective_user.id)
+    if user_row:
+        user_input_desc = message.text or f"رسانه ({message_type(message)})"
+        await report_bot_interaction(context, user_row, user_input_desc, ERR_NO_TARGET)
 
 
 async def broadcast_to_all(update, context, message) -> None:
@@ -753,6 +865,22 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 status="🚫 مسدود" if target["is_banned"] else "✅ فعال",
             ),
             parse_mode=ParseMode.HTML,
+        )
+        return
+
+    # ---------------- پاسخ ادمین به پشتیبانی ----------------
+    if data.startswith("support:reply:"):
+        if not is_admin(user_id):
+            await query.answer(NO_ACCESS, show_alert=True)
+            return
+        target_uid = int(data.split(":")[-1])
+        target_user = await db.get_user_by_id(target_uid)
+        t_name = esc(full_name(target_user)) if target_user else "کاربر"
+        context.user_data["replying_support"] = target_uid
+        await query.message.reply_text(
+            SUPPORT_REPLY_PROMPT.format(name=t_name, user_id=target_uid),
+            parse_mode=ParseMode.HTML,
+            reply_markup=cancel_keyboard(),
         )
         return
 
