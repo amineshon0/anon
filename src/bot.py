@@ -1060,14 +1060,7 @@ def main() -> None:
     application.add_handler(CallbackQueryHandler(callback_handler))
     application.add_handler(
         MessageHandler(
-            filters.TEXT
-            | filters.PHOTO
-            | filters.VOICE
-            | filters.VIDEO
-            | filters.AUDIO
-            | filters.DOCUMENT
-            | filters.STICKER
-            | filters.VIDEO_NOTE,
+            ~filters.COMMAND,
             content_handler,
         )
     )
