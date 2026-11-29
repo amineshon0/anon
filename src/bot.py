@@ -14,8 +14,18 @@
 """
 import html
 import logging
+import os
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+# تضمین قرارگیری مسیر پوشه src و ریشه پروژه در sys.path
+# برای سازگاری کامل هم با `python src/bot.py` و هم `python -m src.bot` در Render
+_CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+_PARENT_DIR = os.path.dirname(_CURRENT_DIR)
+for _p in (_CURRENT_DIR, _PARENT_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from telegram import Update
 from telegram.constants import ParseMode
