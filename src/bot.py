@@ -1,11 +1,24 @@
+"""ربات پیام‌رسان ناشناس تلگرام
+
+ویژگی‌ها:
+- لینک اختصاصی ناشناس برای هر کاربر (قابل ریست)
+- ارسال متن، عکس، ویس، ویدیو، موزیک، فایل، استیکر و ویدیو دایره‌ای
+- پاسخ دوطرفه و مسدود کردن فرستنده زیر هر پیام
+- سیستم دسترسی سه‌سطحی:
+    سطح ۰: حالت ناشناس کامل (پیش‌فرض)
+    سطح ۱: مشاهده هویت فرستنده (بدون حالت ناشناس)
+    سطح ۲: دسترسی پیشرفته — مشاهده مشخصات کامل فرستنده
+  ادمین‌ها از پنل مدیریت به کاربران دسترسی می‌دهند.
+- پنل مدیریت دو ادمینه (از متغیر ADMIN_IDS)
+- سرور Healthcheck داخلی برای اجرای رایگان روی Render.com
+"""
+import html
 import logging
-import os
 import threading
-from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from telegram import Message, Update
+
+from telegram import Update
 from telegram.constants import ParseMode
-from telegram.error import Forbidden, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -15,35 +28,77 @@ from telegram.ext import (
     filters,
 )
 
-from src.config import ADMIN_IDS, BOT_TOKEN, DATABASE_PATH
-from src.database import Database
-from src.keyboards import (
+from config import BOT_TOKEN, DATABASE_PATH, PORT, is_admin
+from database import Database
+from keyboards import (
     BTN_ADMIN,
     BTN_HELP,
     BTN_MY_LINK,
     BTN_SETTINGS,
     BTN_STATS,
-    admin_panel_keyboard,
-    after_send_keyboard,
-    back_home_keyboard,
+    admin_keyboard,
+    admin_user_keyboard,
+    admin_users_keyboard,
+    back_keyboard,
     cancel_keyboard,
-    home_reply_keyboard,
-    incoming_message_keyboard,
+    confirm_block_keyboard,
+    confirm_reset_keyboard,
+    confirm_unblock_all_keyboard,
     link_keyboard,
-    main_menu_keyboard,
+    main_keyboard,
+    message_actions_keyboard,
     settings_keyboard,
 )
-from src.texts import (
-    help_text,
-    incoming_message_header,
-    incoming_text_card,
-    message_sent_text,
-    my_link_text,
-    reply_prompt_text,
-    send_prompt_text,
-    settings_text,
-    stats_text,
-    welcome_home,
+from texts import (
+    ADMIN_MENU_TEXT,
+    ADMIN_STATS_TEXT,
+    ANON_HEADER,
+    ASK_MESSAGE_TEXT,
+    BAN_OK,
+    BLOCKED_OK,
+    BROADCAST_DONE,
+    BROADCAST_PROMPT,
+    CANCELLED,
+    CONFIRM_BLOCK,
+    CONFIRM_RESET,
+    CONFIRM_UNBLOCK_ALL,
+    DEFAULT_WELCOME,
+    ERR_BANNED,
+    ERR_CANNOT_SEND,
+    ERR_LINK_INVALID,
+    ERR_NO_TARGET,
+    ERR_NOT_RECEIVING,
+    ERR_SELF,
+    ERR_SEND_FAILED,
+    ERR_USER_NOT_FOUND,
+    HELP_TEXT,
+    LINK_RESET_OK,
+    LINK_TEXT,
+    MESSAGE_SENT,
+    NO_ACCESS,
+    NORMAL_HEADER,
+    NORMAL_REPLY_HEADER,
+    PERMISSION_DESCRIPTIONS,
+    PERMISSION_GRANTED,
+    PERMISSION_NAMES,
+    PERMISSION_REVOKED,
+    PERM_SET_OK,
+    PROFILE_TEXT,
+    RECEIVING_OFF,
+    RECEIVING_ON,
+    REPLY_HEADER,
+    REPLY_PROMPT,
+    SENDER_INFO,
+    SETTINGS_TEXT,
+    START_TEXT,
+    STATS_TEXT,
+    UNBAN_OK,
+    UNBLOCKED_ALL_OK,
+    UNKNOWN_COMMAND,
+    USER_DETAIL_TEXT,
+    WELCOME_DELETED_OK,
+    WELCOME_PROMPT,
+    WELCOME_SET_OK,
 )
 
 logging.basicConfig(
@@ -52,569 +107,697 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-db = Database(DATABASE_PATH)
+db: Database | None = None
+BOT_USERNAME = ""
 
 
-class _HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.end_headers()
-        self.wfile.write(b"OK - Anonymous Telegram Bot is running")
+# ---------------------------------------------------------------------------
+# سرور Healthcheck داخلی (برای Render.com — بدون نیاز به سرور خارجی)
+# ---------------------------------------------------------------------------
+def start_health_server(port: int) -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"OK")
 
-    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("0.0.0.0", port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    logger.info("Healthcheck server started on port %s", port)
+
+
+# ---------------------------------------------------------------------------
+# توابع کمکی
+# ---------------------------------------------------------------------------
+def esc(text) -> str:
+    return html.escape(str(text or ""))
+
+
+def make_link(token: str) -> str:
+    return f"https://t.me/{BOT_USERNAME}?start={token}"
+
+
+def full_name(user_row: dict) -> str:
+    name = user_row.get("first_name") or "بدون نام"
+    if user_row.get("last_name"):
+        name += f" {user_row['last_name']}"
+    return name
+
+
+def message_type(message) -> str:
+    if message.text:
+        return "text"
+    if message.photo:
+        return "photo"
+    if message.voice:
+        return "voice"
+    if message.video:
+        return "video"
+    if message.audio:
+        return "audio"
+    if message.document:
+        return "document"
+    if message.sticker:
+        return "sticker"
+    if message.video_note:
+        return "video_note"
+    return "unknown"
+
+
+def build_header(sender_row: dict, receiver_perm: int, is_reply: bool) -> str:
+    """ساخت هدر پیام بر اساس سطح دسترسی گیرنده"""
+    if receiver_perm >= 1:
+        # دسترسی دارد: پیام بدون حالت ناشناس + مشخصات فرستنده
+        title = NORMAL_REPLY_HEADER if is_reply else NORMAL_HEADER
+        name = full_name(sender_row)
+        if sender_row.get("username"):
+            name += f" (@{sender_row['username']})"
+        info = SENDER_INFO.format(name=esc(name), user_id=sender_row["user_id"])
+        return f"{title}\n{info}"
+    # حالت ناشناس کامل
+    return REPLY_HEADER if is_reply else ANON_HEADER
+
+
+async def forward_message(context, sender_row, receiver_row, message, is_reply=False) -> bool:
+    """ارسال پیام به گیرنده با هدر مناسب بر اساس سطح دسترسی او"""
+    receiver_id = receiver_row["user_id"]
+    sender_id = sender_row["user_id"]
+    perm = receiver_row["permission_level"]
+
+    header = build_header(sender_row, perm, is_reply)
+    keyboard = message_actions_keyboard(sender_id, show_profile=(perm >= 2))
+
+    try:
+        if message.text:
+            await context.bot.send_message(
+                chat_id=receiver_id,
+                text=f"{header}\n\n{esc(message.text)}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+        elif message.photo:
+            caption = header
+            if message.caption:
+                caption += f"\n\n{esc(message.caption)}"
+            await context.bot.send_photo(
+                chat_id=receiver_id,
+                photo=message.photo[-1].file_id,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+        elif message.voice:
+            caption = header
+            if message.caption:
+                caption += f"\n\n{esc(message.caption)}"
+            await context.bot.send_voice(
+                chat_id=receiver_id,
+                voice=message.voice.file_id,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+        elif message.video:
+            caption = header
+            if message.caption:
+                caption += f"\n\n{esc(message.caption)}"
+            await context.bot.send_video(
+                chat_id=receiver_id,
+                video=message.video.file_id,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+        elif message.audio:
+            caption = header
+            if message.caption:
+                caption += f"\n\n{esc(message.caption)}"
+            await context.bot.send_audio(
+                chat_id=receiver_id,
+                audio=message.audio.file_id,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+        elif message.document:
+            caption = header
+            if message.caption:
+                caption += f"\n\n{esc(message.caption)}"
+            await context.bot.send_document(
+                chat_id=receiver_id,
+                document=message.document.file_id,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+        elif message.sticker:
+            # استیکر کپشن ندارد: اول هدر با دکمه‌ها، بعد استیکر
+            await context.bot.send_message(
+                chat_id=receiver_id,
+                text=header,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+            await context.bot.send_sticker(chat_id=receiver_id, sticker=message.sticker.file_id)
+        elif message.video_note:
+            # ویدیو دایره‌ای هم کپشن ندارد
+            await context.bot.send_message(
+                chat_id=receiver_id,
+                text=header,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+            await context.bot.send_video_note(chat_id=receiver_id, video_note=message.video_note.file_id)
+        else:
+            return False
+    except Exception as exc:
+        logger.warning("Failed to forward message to %s: %s", receiver_id, exc)
+        return False
+
+    await db.log_message(sender_id, receiver_id, message_type(message))
+    return True
+
+
+def clear_states(context) -> None:
+    for key in ("target_user_id", "reply_to", "editing_welcome", "broadcasting"):
+        context.user_data.pop(key, None)
+
+
+async def deliver(update, context, target_id: int, is_reply: bool) -> None:
+    """تحویل پیام به کاربر مقصد با بررسی همه شرایط (مسدودی، خاموش بودن دریافت و...)"""
+    message = update.message
+    sender_row = await db.get_or_create_user(update.effective_user)
+
+    if sender_row["is_banned"]:
+        await message.reply_text(ERR_BANNED)
+        clear_states(context)
         return
 
-
-def _start_health_server() -> None:
-    """Starts a tiny HTTP server when PORT is set (for free cloud hosts like Render/Koyeb)."""
-    port_raw = os.getenv("PORT", "").strip()
-    if not port_raw.isdigit():
-        return
-    port = int(port_raw)
-    server = HTTPServer(("0.0.0.0", port), _HealthHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    logger.info("Healthcheck HTTP server listening on port %s", port)
-
-
-def _is_admin(user_id: int) -> bool:
-    return user_id in ADMIN_IDS
-
-
-def _clear_state(context: ContextTypes.DEFAULT_TYPE) -> None:
-    context.user_data.pop("mode", None)
-    context.user_data.pop("target_id", None)
-    context.user_data.pop("target_code", None)
-    context.user_data.pop("reply_to_msg_id", None)
-
-
-async def _build_user_link(context: ContextTypes.DEFAULT_TYPE, link_code: str) -> str:
-    bot_username = context.bot.username
-    return f"https://t.me/{bot_username}?start=u_{link_code}"
-
-
-def _admin_stats_text() -> str:
-    stats = db.get_global_stats()
-    return (
-        "🛡️ <b>پنل مدیریت ربات</b>\n\n"
-        f"👥 <b>کل کاربران:</b> <code>{stats['users']}</code>\n"
-        f"💌 <b>کل پیام‌های ردوبدل شده:</b> <code>{stats['messages']}</code>\n"
-        f"👮 <b>تعداد ادمین‌های فعال:</b> <code>{len(ADMIN_IDS)}</code>"
-    )
-
-
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
-    message = update.effective_message
-    if not user or not message:
+    receiver_row = await db.get_user_by_id(target_id)
+    if receiver_row is None:
+        await message.reply_text(ERR_USER_NOT_FOUND)
+        clear_states(context)
         return
 
-    _clear_state(context)
-    db.get_or_create_user(user.id, user.full_name, user.username)
-    is_admin = _is_admin(user.id)
-
-    if context.args and context.args[0].startswith("u_"):
-        code = context.args[0][2:]
-        await _prompt_anonymous_send(update, context, code)
+    if not receiver_row["is_receiving"]:
+        await message.reply_text(ERR_NOT_RECEIVING)
+        clear_states(context)
         return
 
-    await message.reply_text(
-        welcome_home(user.first_name),
+    if await db.is_blocked(target_id, sender_row["user_id"]):
+        await message.reply_text(ERR_CANNOT_SEND)
+        clear_states(context)
+        return
+
+    ok = await forward_message(context, sender_row, receiver_row, message, is_reply=is_reply)
+    if ok:
+        await message.reply_text(MESSAGE_SENT)
+    else:
+        await message.reply_text(ERR_SEND_FAILED)
+    clear_states(context)
+
+
+# ---------------------------------------------------------------------------
+# هندلرهای دکمه‌های کیبورد دائمی
+# ---------------------------------------------------------------------------
+async def show_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_row = await db.get_or_create_user(update.effective_user)
+    link = make_link(user_row["link_token"])
+    await update.message.reply_text(
+        LINK_TEXT.format(link=link),
         parse_mode=ParseMode.HTML,
-        reply_markup=home_reply_keyboard(is_admin=is_admin),
+        reply_markup=link_keyboard(),
     )
 
 
-async def _prompt_anonymous_send(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, code: str
-) -> None:
+async def show_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_row = await db.get_or_create_user(update.effective_user)
+    await update.message.reply_text(
+        SETTINGS_TEXT.format(
+            receiving=RECEIVING_ON if user_row["is_receiving"] else RECEIVING_OFF,
+            welcome="تنظیم شده ✅" if user_row["welcome_text"] else "پیش‌فرض",
+        ),
+        parse_mode=ParseMode.HTML,
+        reply_markup=settings_keyboard(bool(user_row["is_receiving"]), bool(user_row["welcome_text"])),
+    )
+
+
+async def show_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_row = await db.get_or_create_user(update.effective_user)
+    stats = await db.get_user_stats(user_row["user_id"])
+    await update.message.reply_text(
+        STATS_TEXT.format(
+            received=stats["received"],
+            sent=stats["sent"],
+            blocked=stats["blocked"],
+            permission=PERMISSION_NAMES.get(user_row["permission_level"], "بدون دسترسی"),
+        ),
+        parse_mode=ParseMode.HTML,
+        reply_markup=back_keyboard(),
+    )
+
+
+async def show_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        HELP_TEXT, parse_mode=ParseMode.HTML, reply_markup=back_keyboard()
+    )
+
+
+async def show_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text(NO_ACCESS)
+        return
+    await update.message.reply_text(
+        ADMIN_MENU_TEXT, parse_mode=ParseMode.HTML, reply_markup=admin_keyboard()
+    )
+
+
+BUTTON_ACTIONS = {
+    BTN_MY_LINK: show_link,
+    BTN_SETTINGS: show_settings,
+    BTN_STATS: show_stats,
+    BTN_HELP: show_help,
+    BTN_ADMIN: show_admin_menu,
+}
+
+
+# ---------------------------------------------------------------------------
+# هندلرهای اصلی
+# ---------------------------------------------------------------------------
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
-    target = db.get_user_by_code(code)
+    user_row = await db.get_or_create_user(user)
+    keyboard = main_keyboard(is_admin(user.id))
 
-    async def respond(text: str, markup=None) -> None:
-        if update.callback_query:
-            await update.callback_query.edit_message_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=markup
-            )
-        elif update.effective_message:
-            await update.effective_message.reply_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=markup
-            )
+    # ورود از طریق لینک اختصاصی کاربر دیگر: /start <token>
+    if context.args:
+        token = context.args[0]
+        target = await db.get_user_by_token(token)
+        if target is None:
+            await update.message.reply_text(ERR_LINK_INVALID, reply_markup=keyboard)
+            return
+        if target["user_id"] == user.id:
+            await update.message.reply_text(ERR_SELF, reply_markup=keyboard)
+            return
+        if user_row["is_banned"]:
+            await update.message.reply_text(ERR_BANNED, reply_markup=keyboard)
+            return
+        if not target["is_receiving"] or await db.is_blocked(target["user_id"], user.id):
+            await update.message.reply_text(ERR_LINK_INVALID, reply_markup=keyboard)
+            return
 
-    if not target:
-        await respond(
-            "⚠️ <b>لینک معتبر نیست یا تغییر کرده است.</b>",
-            markup=back_home_keyboard(),
+        clear_states(context)
+        context.user_data["target_user_id"] = target["user_id"]
+        welcome = target["welcome_text"] or DEFAULT_WELCOME
+        await update.message.reply_text(
+            f"{esc(welcome)}\n\n{ASK_MESSAGE_TEXT}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=keyboard,
         )
         return
 
-    if user and target["user_id"] == user.id:
-        await respond(
-            "😄 <b>نمی‌تونی به خودت پیام ناشناس بفرستی!</b>\n\n"
-            "لینکت رو برای دوستات بفرست تا برات پیام بذارن.",
-            markup=back_home_keyboard(),
-        )
-        return
-
-    if not target["is_accepting"]:
-        await respond(
-            "🔕 <b>این کاربر فعلاً دریافت پیام ناشناس را غیرفعال کرده است.</b>",
-            markup=back_home_keyboard(),
-        )
-        return
-
-    if user and db.is_blocked(target["user_id"], user.id):
-        await respond(
-            "🚫 <b>امکان ارسال پیام به این کاربر وجود ندارد.</b>",
-            markup=back_home_keyboard(),
-        )
-        return
-
-    context.user_data["mode"] = "send"
-    context.user_data["target_id"] = target["user_id"]
-    context.user_data["target_code"] = target["link_code"]
-
-    await respond(
-        send_prompt_text(target["full_name"], target.get("custom_bio", "")),
-        markup=cancel_keyboard(),
+    link = make_link(user_row["link_token"])
+    await update.message.reply_text(
+        START_TEXT.format(link=link),
+        parse_mode=ParseMode.HTML,
+        reply_markup=keyboard,
     )
 
 
+async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        UNKNOWN_COMMAND,
+        reply_markup=main_keyboard(is_admin(update.effective_user.id)),
+    )
+
+
+async def content_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """مدیریت همه پیام‌های محتوایی: متن، عکس، ویس، ویدیو، موزیک، فایل، استیکر، ویدیو دایره‌ای"""
+    message = update.message
+    user_data = context.user_data
+
+    # حالت ویرایش متن خوش‌آمدگویی
+    if user_data.get("editing_welcome"):
+        if not message.text:
+            await message.reply_text("⚠️ لطفاً متن خوش‌آمدگویی را به صورت متنی بفرستید.")
+            return
+        await db.set_welcome_text(update.effective_user.id, message.text)
+        user_data.pop("editing_welcome", None)
+        await message.reply_text(WELCOME_SET_OK)
+        return
+
+    # حالت پیام همگانی (فقط ادمین)
+    if user_data.get("broadcasting"):
+        user_data.pop("broadcasting", None)
+        await broadcast_to_all(update, context, message)
+        return
+
+    # دکمه‌های کیبورد دائمی پایین صفحه
+    if message.text and message.text in BUTTON_ACTIONS:
+        clear_states(context)
+        await BUTTON_ACTIONS[message.text](update, context)
+        return
+
+    # پاسخ به پیام دریافتی
+    if user_data.get("reply_to"):
+        await deliver(update, context, user_data["reply_to"], is_reply=True)
+        return
+
+    # ارسال پیام به کاربر مقصد (از طریق لینک)
+    if user_data.get("target_user_id"):
+        await deliver(update, context, user_data["target_user_id"], is_reply=False)
+        return
+
+    await message.reply_text(ERR_NO_TARGET, parse_mode=ParseMode.HTML)
+
+
+async def broadcast_to_all(update, context, message) -> None:
+    """ارسال پیام همگانی ادمین به همه کاربران"""
+    user_ids = await db.get_all_user_ids()
+    ok = fail = 0
+    for uid in user_ids:
+        try:
+            await message.copy(chat_id=uid)
+            ok += 1
+        except Exception:
+            fail += 1
+    await update.message.reply_text(BROADCAST_DONE.format(ok=ok, fail=fail))
+
+
+# ---------------------------------------------------------------------------
+# هندلر دکمه‌های شیشه‌ای (Inline)
+# ---------------------------------------------------------------------------
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    user = update.effective_user
-    if not query or not user:
-        return
-
     await query.answer()
     data = query.data or ""
-    db_user = db.get_or_create_user(user.id, user.full_name, user.username)
-    is_admin = _is_admin(user.id)
+    user_id = update.effective_user.id
+    user_data = context.user_data
 
-    if data == "menu:home":
-        _clear_state(context)
-        await query.edit_message_text(
-            welcome_home(user.first_name),
-            parse_mode=ParseMode.HTML,
-            reply_markup=main_menu_keyboard(is_admin=is_admin),
+    # ---------------- پاسخ به این پیام ----------------
+    if data.startswith("reply:"):
+        sender_id = int(data.split(":")[1])
+        if not await db.message_exists(sender_id, user_id):
+            await query.answer("⚠️ این پیام معتبر نیست.", show_alert=True)
+            return
+        if await db.is_blocked(user_id, sender_id):
+            await query.answer("⚠️ این کاربر را مسدود کرده‌اید.", show_alert=True)
+            return
+        user_data.pop("target_user_id", None)
+        user_data["reply_to"] = sender_id
+        await query.message.reply_text(
+            REPLY_PROMPT, parse_mode=ParseMode.HTML, reply_markup=cancel_keyboard()
         )
         return
 
-    if data == "menu:link":
-        _clear_state(context)
-        link = await _build_user_link(context, db_user["link_code"])
+    # ---------------- مسدود کردن فرستنده ----------------
+    if data.startswith("block_confirm:"):
+        sender_id = int(data.split(":")[1])
+        await db.block_user(user_id, sender_id)
+        await query.edit_message_text(BLOCKED_OK)
+        return
+
+    if data.startswith("block:"):
+        sender_id = int(data.split(":")[1])
         await query.edit_message_text(
-            my_link_text(link, bool(db_user["is_accepting"]), db_user["custom_bio"]),
-            parse_mode=ParseMode.HTML,
-            reply_markup=link_keyboard(link),
+            CONFIRM_BLOCK, reply_markup=confirm_block_keyboard(sender_id)
         )
         return
 
-    if data == "link:regen":
-        new_code = db.regenerate_link_code(user.id)
-        link = await _build_user_link(context, new_code)
-        await query.edit_message_text(
-            "🔄 <b>لینک جدید ساخته شد!</b> (لینک قبلی دیگه کار نمی‌کنه)\n\n"
-            + my_link_text(link, bool(db_user["is_accepting"]), db_user["custom_bio"]),
+    # ---------------- مشخصات کامل فرستنده (فقط سطح دسترسی ۲) ----------------
+    if data.startswith("profile:"):
+        sender_id = int(data.split(":")[1])
+        me = await db.get_user_by_id(user_id)
+        if me is None or me["permission_level"] < 2:
+            await query.answer("⛔ برای مشاهده مشخصات کامل، دسترسی پیشرفته لازم است.", show_alert=True)
+            return
+        if not await db.message_exists(sender_id, user_id):
+            await query.answer("⚠️ این پیام معتبر نیست.", show_alert=True)
+            return
+        target = await db.get_user_by_id(sender_id)
+        if target is None:
+            await query.answer(ERR_USER_NOT_FOUND, show_alert=True)
+            return
+        stats = await db.get_user_stats(sender_id)
+        await query.message.reply_text(
+            PROFILE_TEXT.format(
+                user_id=target["user_id"],
+                name=esc(full_name(target)),
+                username=f"@{target['username']}" if target["username"] else "—",
+                language=target["language_code"] or "—",
+                created_at=target["created_at"],
+                last_seen=target["last_seen"] or "—",
+                received=stats["received"],
+                sent=stats["sent"],
+                permission=PERMISSION_NAMES.get(target["permission_level"], "بدون دسترسی"),
+                status="🚫 مسدود" if target["is_banned"] else "✅ فعال",
+            ),
             parse_mode=ParseMode.HTML,
-            reply_markup=link_keyboard(link),
         )
         return
 
-    if data == "menu:settings":
-        _clear_state(context)
-        await query.edit_message_text(
-            settings_text(bool(db_user["is_accepting"]), db_user["custom_bio"]),
-            parse_mode=ParseMode.HTML,
-            reply_markup=settings_keyboard(bool(db_user["is_accepting"])),
-        )
+    # ---------------- انصراف ----------------
+    if data == "cancel":
+        clear_states(context)
+        await query.edit_message_text(CANCELLED)
         return
+
+    # ---------------- بازگشت به منوی اصلی ----------------
+    if data == "back:main":
+        clear_states(context)
+        await query.edit_message_text("🏠 منوی اصلی")
+        return
+
+    # ---------------- تنظیمات ----------------
+    if data.startswith("settings:"):
+        await handle_settings_callback(update, context, data)
+        return
+
+    # ---------------- لینک ----------------
+    if data.startswith("link:"):
+        await handle_link_callback(update, context, data)
+        return
+
+    # ---------------- پنل مدیریت ----------------
+    if data.startswith("admin:"):
+        await handle_admin_callback(update, context, data)
+        return
+
+
+async def handle_settings_callback(update, context, data) -> None:
+    query = update.callback_query
+    user_id = update.effective_user.id
+    user_row = await db.get_or_create_user(update.effective_user)
 
     if data == "settings:toggle":
-        new_status = db.toggle_accepting(user.id)
+        new_value = not bool(user_row["is_receiving"])
+        await db.set_receiving(user_id, new_value)
         await query.edit_message_text(
-            settings_text(new_status, db_user["custom_bio"]),
+            SETTINGS_TEXT.format(
+                receiving=RECEIVING_ON if new_value else RECEIVING_OFF,
+                welcome="تنظیم شده ✅" if user_row["welcome_text"] else "پیش‌فرض",
+            ),
             parse_mode=ParseMode.HTML,
-            reply_markup=settings_keyboard(new_status),
+            reply_markup=settings_keyboard(new_value, bool(user_row["welcome_text"])),
         )
         return
 
-    if data == "settings:bio":
-        context.user_data["mode"] = "set_bio"
-        await query.edit_message_text(
-            "📝 <b>تنظیم متن خوش‌آمدگویی</b>\n\n"
-            "متنی که می‌خوای وقتی بقیه روی لینکت کلیک می‌کنن ببینن رو بفرست (حداکثر ۲۰۰ کاراکتر).\n"
-            "برای حذف متن، کلمه <code>حذف</code> رو بفرست.",
-            parse_mode=ParseMode.HTML,
-            reply_markup=cancel_keyboard(),
-        )
+    if data == "settings:welcome":
+        context.user_data["editing_welcome"] = True
+        await query.message.reply_text(WELCOME_PROMPT, reply_markup=cancel_keyboard())
+        return
+
+    if data == "settings:welcome_del":
+        await db.set_welcome_text(user_id, None)
+        await query.edit_message_text(WELCOME_DELETED_OK)
         return
 
     if data == "settings:unblock_all":
-        count = db.unblock_all(user.id)
         await query.edit_message_text(
-            f"🔓 <b>مسدودیت {count} کاربر با موفقیت برداشته شد.</b>",
+            CONFIRM_UNBLOCK_ALL,
             parse_mode=ParseMode.HTML,
-            reply_markup=back_home_keyboard(),
+            reply_markup=confirm_unblock_all_keyboard(),
         )
         return
 
-    if data == "menu:stats":
-        _clear_state(context)
-        stats = db.get_user_stats(user.id)
+    if data == "settings:unblock_all_confirm":
+        count = await db.unblock_all(user_id)
+        await query.edit_message_text(UNBLOCKED_ALL_OK.format(count=count))
+        return
+
+
+async def handle_link_callback(update, context, data) -> None:
+    query = update.callback_query
+    user_id = update.effective_user.id
+
+    if data == "link:reset":
+        await query.edit_message_text(CONFIRM_RESET, reply_markup=confirm_reset_keyboard())
+        return
+
+    if data == "link:reset_confirm":
+        token = await db.reset_link(user_id)
         await query.edit_message_text(
-            stats_text(stats["received"], stats["sent"], stats["blocked"]),
+            LINK_RESET_OK.format(link=make_link(token)),
             parse_mode=ParseMode.HTML,
-            reply_markup=back_home_keyboard(),
         )
         return
 
-    if data == "menu:help":
-        _clear_state(context)
+
+async def handle_admin_callback(update, context, data) -> None:
+    query = update.callback_query
+    user_id = update.effective_user.id
+
+    if not is_admin(user_id):
+        await query.answer(NO_ACCESS, show_alert=True)
+        return
+
+    if data == "admin:menu":
         await query.edit_message_text(
-            help_text(),
-            parse_mode=ParseMode.HTML,
-            reply_markup=back_home_keyboard(),
+            ADMIN_MENU_TEXT, parse_mode=ParseMode.HTML, reply_markup=admin_keyboard()
         )
         return
 
-    if data == "menu:admin":
-        if not is_admin:
-            return
-        _clear_state(context)
+    if data == "admin:stats":
+        stats = await db.get_global_stats()
         await query.edit_message_text(
-            _admin_stats_text(),
+            ADMIN_STATS_TEXT.format(users=stats["users"], messages=stats["messages"]),
             parse_mode=ParseMode.HTML,
-            reply_markup=admin_panel_keyboard(),
+            reply_markup=admin_keyboard(),
         )
         return
 
-    if data == "action:cancel":
-        _clear_state(context)
+    if data.startswith("admin:users:"):
+        page = int(data.split(":")[-1])
+        per_page = 10
+        users, total = await db.get_users_page(page, per_page)
+        total_pages = max(1, (total + per_page - 1) // per_page)
+        page = min(page, total_pages - 1)
         await query.edit_message_text(
-            "❌ <b>عملیات لغو شد.</b>",
+            f"👥 <b>لیست کاربران</b> (صفحه {page + 1} از {total_pages})\n\nبرای مشاهده مشخصات و مدیریت دسترسی، روی کاربر کلیک کنید:",
             parse_mode=ParseMode.HTML,
-            reply_markup=main_menu_keyboard(is_admin=is_admin),
+            reply_markup=admin_users_keyboard(users, page, total_pages),
         )
         return
 
-    if data.startswith("send:again:"):
-        code = data.split(":", 2)[2]
-        await _prompt_anonymous_send(update, context, code)
-        return
-
-    if data.startswith("msg:reply:"):
-        msg_id = int(data.split(":")[2])
-        record = db.get_message(msg_id)
-        if not record or record["receiver_id"] != user.id:
-            await query.message.reply_text(
-                "⚠️ <b>پیام مورد نظر پیدا نشد.</b>", parse_mode=ParseMode.HTML
-            )
+    if data.startswith("admin:user:"):
+        target_id = int(data.split(":")[-1])
+        target = await db.get_user_by_id(target_id)
+        if target is None:
+            await query.answer(ERR_USER_NOT_FOUND, show_alert=True)
             return
-
-        context.user_data["mode"] = "reply"
-        context.user_data["target_id"] = record["sender_id"]
-        context.user_data["reply_to_msg_id"] = msg_id
-        await query.message.reply_text(
-            reply_prompt_text(),
+        stats = await db.get_user_stats(target_id)
+        await query.edit_message_text(
+            USER_DETAIL_TEXT.format(
+                user_id=target["user_id"],
+                name=esc(full_name(target)),
+                username=f"@{target['username']}" if target["username"] else "—",
+                language=target["language_code"] or "—",
+                created_at=target["created_at"],
+                last_seen=target["last_seen"] or "—",
+                received=stats["received"],
+                sent=stats["sent"],
+                permission=PERMISSION_NAMES.get(target["permission_level"], "بدون دسترسی"),
+                status="🚫 مسدود" if target["is_banned"] else "✅ فعال",
+            ),
             parse_mode=ParseMode.HTML,
-            reply_markup=cancel_keyboard(),
+            reply_markup=admin_user_keyboard(target_id, bool(target["is_banned"])),
         )
         return
 
-    if data.startswith("msg:block:"):
-        msg_id = int(data.split(":")[2])
-        record = db.get_message(msg_id)
-        if not record or record["receiver_id"] != user.id:
-            return
-
-        db.block_user(user.id, record["sender_id"])
-        await query.message.reply_text(
-            "🚫 <b>فرستنده این پیام مسدود شد.</b>\n"
-            "از این به بعد نمی‌تونه برات پیام ناشناس بفرسته.",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-
-async def _deliver_message(
-    context: ContextTypes.DEFAULT_TYPE,
-    receiver_id: int,
-    msg: Message,
-    saved_msg_id: int,
-    is_reply: bool,
-) -> str:
-    """Delivers text or media anonymously to the receiver and returns the msg_type."""
-    kb = incoming_message_keyboard(saved_msg_id)
-    header = incoming_message_header(is_reply=is_reply)
-    caption_extra = (
-        f"\n\n<blockquote>{escape(msg.caption)}</blockquote>" if msg.caption else ""
-    )
-    media_caption = f"{header}{caption_extra}"
-
-    if msg.text:
-        await context.bot.send_message(
-            chat_id=receiver_id,
-            text=incoming_text_card(msg.text, is_reply=is_reply),
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb,
-        )
-        return "text"
-
-    if msg.photo:
-        await context.bot.send_photo(
-            chat_id=receiver_id,
-            photo=msg.photo[-1].file_id,
-            caption=media_caption,
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb,
-        )
-        return "photo"
-
-    if msg.voice:
-        await context.bot.send_voice(
-            chat_id=receiver_id,
-            voice=msg.voice.file_id,
-            caption=media_caption,
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb,
-        )
-        return "voice"
-
-    if msg.video:
-        await context.bot.send_video(
-            chat_id=receiver_id,
-            video=msg.video.file_id,
-            caption=media_caption,
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb,
-        )
-        return "video"
-
-    if msg.audio:
-        await context.bot.send_audio(
-            chat_id=receiver_id,
-            audio=msg.audio.file_id,
-            caption=media_caption,
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb,
-        )
-        return "audio"
-
-    if msg.document:
-        await context.bot.send_document(
-            chat_id=receiver_id,
-            document=msg.document.file_id,
-            caption=media_caption,
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb,
-        )
-        return "document"
-
-    if msg.sticker:
-        await context.bot.send_message(
-            chat_id=receiver_id, text=header, parse_mode=ParseMode.HTML
-        )
-        await context.bot.send_sticker(
-            chat_id=receiver_id,
-            sticker=msg.sticker.file_id,
-            reply_markup=kb,
-        )
-        return "sticker"
-
-    if msg.video_note:
-        await context.bot.send_message(
-            chat_id=receiver_id, text=header, parse_mode=ParseMode.HTML
-        )
-        await context.bot.send_video_note(
-            chat_id=receiver_id,
-            video_note=msg.video_note.file_id,
-            reply_markup=kb,
-        )
-        return "video_note"
-
-    raise ValueError("unsupported_media")
-
-
-async def _handle_reply_keyboard_buttons(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, text: str
-) -> bool:
-    """Handles bottom ReplyKeyboard button presses. Returns True if handled."""
-    user = update.effective_user
-    msg = update.effective_message
-    if not user or not msg:
-        return False
-
-    db_user = db.get_or_create_user(user.id, user.full_name, user.username)
-    is_admin = _is_admin(user.id)
-
-    if text == BTN_MY_LINK:
-        _clear_state(context)
-        link = await _build_user_link(context, db_user["link_code"])
-        await msg.reply_text(
-            my_link_text(link, bool(db_user["is_accepting"]), db_user["custom_bio"]),
-            parse_mode=ParseMode.HTML,
-            reply_markup=link_keyboard(link),
-        )
-        return True
-
-    if text == BTN_SETTINGS:
-        _clear_state(context)
-        await msg.reply_text(
-            settings_text(bool(db_user["is_accepting"]), db_user["custom_bio"]),
-            parse_mode=ParseMode.HTML,
-            reply_markup=settings_keyboard(bool(db_user["is_accepting"])),
-        )
-        return True
-
-    if text == BTN_STATS:
-        _clear_state(context)
-        stats = db.get_user_stats(user.id)
-        await msg.reply_text(
-            stats_text(stats["received"], stats["sent"], stats["blocked"]),
-            parse_mode=ParseMode.HTML,
-            reply_markup=back_home_keyboard(),
-        )
-        return True
-
-    if text == BTN_HELP:
-        _clear_state(context)
-        await msg.reply_text(
-            help_text(),
-            parse_mode=ParseMode.HTML,
-            reply_markup=back_home_keyboard(),
-        )
-        return True
-
-    if text == BTN_ADMIN and is_admin:
-        _clear_state(context)
-        await msg.reply_text(
-            _admin_stats_text(),
-            parse_mode=ParseMode.HTML,
-            reply_markup=admin_panel_keyboard(),
-        )
-        return True
-
-    return False
-
-
-async def incoming_user_message(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
-    user = update.effective_user
-    msg = update.effective_message
-    if not user or not msg:
-        return
-
-    db.get_or_create_user(user.id, user.full_name, user.username)
-    is_admin = _is_admin(user.id)
-
-    # اگر کاربر یکی از دکمه‌های کیبورد پایین صفحه را زد
-    if msg.text and await _handle_reply_keyboard_buttons(update, context, msg.text):
-        return
-
-    mode = context.user_data.get("mode")
-
-    if mode == "set_bio":
-        if not msg.text:
-            await msg.reply_text(
-                "⚠️ لطفاً فقط متن ارسال کن.", reply_markup=cancel_keyboard()
-            )
-            return
-        bio = "" if msg.text.strip() == "حذف" else msg.text.strip()
-        db.set_custom_bio(user.id, bio)
-        _clear_state(context)
-        await msg.reply_text(
-            "✅ <b>متن خوش‌آمدگویی با موفقیت ذخیره شد!</b>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=home_reply_keyboard(is_admin=is_admin),
-        )
-        return
-
-    if mode in ("send", "reply"):
-        target_id = context.user_data.get("target_id")
-        target_code = context.user_data.get("target_code")
-        reply_to_msg_id = context.user_data.get("reply_to_msg_id")
-        is_reply = mode == "reply"
-
-        if not target_id:
-            _clear_state(context)
-            return
-
-        if db.is_blocked(target_id, user.id):
-            _clear_state(context)
-            await msg.reply_text(
-                "🚫 <b>امکان ارسال پیام به این کاربر وجود ندارد.</b>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=back_home_keyboard(),
-            )
-            return
-
-        saved_msg_id = db.save_message(
-            sender_id=user.id,
-            receiver_id=target_id,
-            msg_type="media" if not msg.text else "text",
-            reply_to_msg_id=reply_to_msg_id,
-        )
-
+    if data.startswith("admin:perm:"):
+        _, _, level, target_id = data.split(":")
+        level = int(level)
+        target_id = int(target_id)
+        await db.set_permission(target_id, level)
+        # اطلاع‌رسانی به کاربر
         try:
-            await _deliver_message(context, target_id, msg, saved_msg_id, is_reply)
-        except ValueError:
-            await msg.reply_text(
-                "⚠️ این نوع پیام پشتیبانی نمی‌شه. لطفاً متن، عکس، ویس، ویدیو یا استیکر بفرست.",
-                reply_markup=cancel_keyboard(),
-            )
-            return
-        except Forbidden:
-            _clear_state(context)
-            await msg.reply_text(
-                "⚠️ <b>متأسفانه این کاربر ربات را مسدود کرده است و پیام به دستش نرسید.</b>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=back_home_keyboard(),
-            )
-            return
-        except TelegramError as exc:
-            logger.exception("Failed to deliver message: %s", exc)
-            _clear_state(context)
-            await msg.reply_text(
-                "⚠️ <b>خطایی در ارسال پیام رخ داد. لطفاً دوباره تلاش کن.</b>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=back_home_keyboard(),
-            )
-            return
-
-        _clear_state(context)
-        await msg.reply_text(
-            message_sent_text(is_reply=is_reply),
-            parse_mode=ParseMode.HTML,
-            reply_markup=after_send_keyboard(None if is_reply else target_code),
-        )
+            if level == 0:
+                await context.bot.send_message(target_id, PERMISSION_REVOKED)
+            else:
+                await context.bot.send_message(
+                    target_id,
+                    PERMISSION_GRANTED.format(
+                        permission=PERMISSION_NAMES[level],
+                        description=PERMISSION_DESCRIPTIONS.get(level, ""),
+                    ),
+                    parse_mode=ParseMode.HTML,
+                )
+        except Exception:
+            pass
+        await query.answer(PERM_SET_OK.format(permission=PERMISSION_NAMES[level]))
+        # رفرش نمایش مشخصات کاربر
+        await handle_admin_callback(update, context, f"admin:user:{target_id}")
         return
 
-    # پیام پیش‌فرض وقتی کاربر خارج از منو پیام می‌فرستد
-    await msg.reply_text(
-        "👇 از دکمه‌های زیر استفاده کن:",
-        reply_markup=home_reply_keyboard(is_admin=is_admin),
-    )
+    if data.startswith("admin:ban:"):
+        target_id = int(data.split(":")[-1])
+        await db.set_banned(target_id, True)
+        await query.answer(BAN_OK)
+        await handle_admin_callback(update, context, f"admin:user:{target_id}")
+        return
+
+    if data.startswith("admin:unban:"):
+        target_id = int(data.split(":")[-1])
+        await db.set_banned(target_id, False)
+        await query.answer(UNBAN_OK)
+        await handle_admin_callback(update, context, f"admin:user:{target_id}")
+        return
+
+    if data == "admin:broadcast":
+        context.user_data["broadcasting"] = True
+        await query.message.reply_text(BROADCAST_PROMPT, reply_markup=cancel_keyboard())
+        return
+
+
+# ---------------------------------------------------------------------------
+# راه‌اندازی
+# ---------------------------------------------------------------------------
+async def post_init(application) -> None:
+    global db, BOT_USERNAME
+    db = Database(DATABASE_PATH)
+    await db.connect()
+    me = await application.bot.get_me()
+    BOT_USERNAME = me.username
+    logger.info("Bot started as @%s", BOT_USERNAME)
 
 
 def main() -> None:
     if not BOT_TOKEN:
-        raise RuntimeError(
-            "BOT_TOKEN is missing! Copy .env.example to .env and set your Telegram Bot Token."
+        raise SystemExit("❌ متغیر محیطی BOT_TOKEN تنظیم نشده است!")
+
+    # سرور Healthcheck برای Render.com
+    start_health_server(PORT)
+
+    application = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(post_init)
+        .build()
+    )
+
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(MessageHandler(filters.COMMAND, unknown_command))
+    application.add_handler(CallbackQueryHandler(callback_handler))
+    application.add_handler(
+        MessageHandler(
+            filters.TEXT
+            | filters.PHOTO
+            | filters.VOICE
+            | filters.VIDEO
+            | filters.AUDIO
+            | filters.DOCUMENT
+            | filters.STICKER
+            | filters.VIDEO_NOTE,
+            content_handler,
         )
+    )
 
-    _start_health_server()
-
-    app = Application.builder().token(BOT_TOKEN).build()
-
-    app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(CallbackQueryHandler(callback_handler))
-    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, incoming_user_message))
-
-    logger.info("Anonymous Telegram Bot is running...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    logger.info("Bot is running...")
+    application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":

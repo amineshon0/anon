@@ -1,16 +1,37 @@
+"""تنظیمات و پیکربندی ربات
+
+همه مقادیر از متغیرهای محیطی (فایل .env یا تنظیمات Render) خوانده می‌شوند.
+"""
 import os
-from pathlib import Path
+
 from dotenv import load_dotenv
 
 load_dotenv()
 
-BOT_TOKEN: str = os.getenv("BOT_TOKEN", "").strip()
+# توکن ربات از BotFather
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 
-_raw_admins = os.getenv("ADMIN_IDS", os.getenv("ADMIN_ID", "")).strip()
-ADMIN_IDS: set[int] = {
-    int(uid.strip())
-    for uid in _raw_admins.split(",")
-    if uid.strip().isdigit()
-}
 
-DATABASE_PATH: Path = Path(os.getenv("DATABASE_PATH", "data/bot.db"))
+def _parse_admin_ids(raw: str) -> list[int]:
+    """تبدیل رشته ADMIN_IDS به لیست آیدی‌های عددی (با کاما جدا شده)"""
+    ids = []
+    for part in raw.split(","):
+        part = part.strip()
+        if part.isdigit():
+            ids.append(int(part))
+    return ids
+
+
+# آیدی عددی دو ادمین (با کاما جدا شده در .env)
+ADMIN_IDS = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
+
+# پورت سرور Healthcheck (برای Render.com)
+PORT = int(os.getenv("PORT", "10000"))
+
+# مسیر دیتابیس SQLite
+DATABASE_PATH = os.getenv("DATABASE_PATH", "data/bot.db")
+
+
+def is_admin(user_id: int) -> bool:
+    """بررسی ادمین بودن کاربر"""
+    return user_id in ADMIN_IDS

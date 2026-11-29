@@ -1,203 +1,245 @@
+"""مدیریت دیتابیس SQLite با aiosqlite"""
+import os
 import secrets
-import sqlite3
-from pathlib import Path
-from typing import Any
+from datetime import datetime, timezone
+
+import aiosqlite
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _new_token() -> str:
+    """ساخت توکن یکتای لینک ناشناس"""
+    return secrets.token_urlsafe(10)
 
 
 class Database:
-    """Lightweight SQLite database manager for the anonymous messaging bot."""
+    """کلاس مدیریت دیتابیس ربات"""
 
-    def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_db()
+    def __init__(self, path: str):
+        self.path = path
+        self.db: aiosqlite.Connection | None = None
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
+    async def connect(self) -> None:
+        directory = os.path.dirname(self.path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        self.db = await aiosqlite.connect(self.path)
+        self.db.row_factory = aiosqlite.Row
+        await self.db.execute("PRAGMA journal_mode=WAL")
+        await self.db.execute("PRAGMA foreign_keys=ON")
+        await self._create_tables()
+        await self.db.commit()
 
-    def _init_db(self) -> None:
-        with self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS users (
-                    user_id INTEGER PRIMARY KEY,
-                    full_name TEXT NOT NULL,
-                    username TEXT,
-                    link_code TEXT UNIQUE NOT NULL,
-                    is_accepting INTEGER NOT NULL DEFAULT 1,
-                    custom_bio TEXT DEFAULT '',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                );
+    async def close(self) -> None:
+        if self.db is not None:
+            await self.db.close()
 
-                CREATE TABLE IF NOT EXISTS messages (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    sender_id INTEGER NOT NULL,
-                    receiver_id INTEGER NOT NULL,
-                    reply_to_msg_id INTEGER,
-                    msg_type TEXT NOT NULL DEFAULT 'text',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                );
+    async def _create_tables(self) -> None:
+        await self.db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                last_name TEXT,
+                language_code TEXT,
+                link_token TEXT UNIQUE NOT NULL,
+                is_receiving INTEGER NOT NULL DEFAULT 1,
+                welcome_text TEXT,
+                permission_level INTEGER NOT NULL DEFAULT 0,
+                is_banned INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                last_seen TEXT
+            );
+            CREATE TABLE IF NOT EXISTS blocked (
+                blocker_id INTEGER NOT NULL,
+                blocked_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (blocker_id, blocked_id)
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender_id INTEGER NOT NULL,
+                receiver_id INTEGER NOT NULL,
+                message_type TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
 
-                CREATE TABLE IF NOT EXISTS blocks (
-                    blocker_id INTEGER NOT NULL,
-                    blocked_id INTEGER NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY (blocker_id, blocked_id)
-                );
-                """
+    # ------------------------------------------------------------------
+    # کاربران
+    # ------------------------------------------------------------------
+    async def get_or_create_user(self, user) -> dict:
+        """دریافت کاربر یا ساخت آن در صورت نبود + به‌روزرسانی اطلاعات"""
+        existing = await self.get_user_by_id(user.id)
+        if existing is None:
+            now = _now()
+            await self.db.execute(
+                """INSERT INTO users
+                   (user_id, username, first_name, last_name, language_code,
+                    link_token, created_at, last_seen)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (user.id, user.username, user.first_name, user.last_name,
+                 user.language_code, _new_token(), now, now),
             )
+            await self.db.commit()
+            return await self.get_user_by_id(user.id)
 
-    @staticmethod
-    def _generate_code() -> str:
-        return secrets.token_urlsafe(8).replace("-", "").replace("_", "")[:10]
+        await self.db.execute(
+            """UPDATE users
+               SET username = ?, first_name = ?, last_name = ?,
+                   language_code = ?, last_seen = ?
+               WHERE user_id = ?""",
+            (user.username, user.first_name, user.last_name,
+             user.language_code, _now(), user.id),
+        )
+        await self.db.commit()
+        return await self.get_user_by_id(user.id)
 
-    def get_or_create_user(
-        self, user_id: int, full_name: str, username: str | None = None
-    ) -> dict[str, Any]:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM users WHERE user_id = ?", (user_id,)
-            ).fetchone()
-            if row:
-                conn.execute(
-                    "UPDATE users SET full_name = ?, username = ? WHERE user_id = ?",
-                    (full_name, username, user_id),
-                )
-                return dict(row)
+    async def get_user_by_id(self, user_id: int) -> dict | None:
+        cursor = await self.db.execute(
+            "SELECT * FROM users WHERE user_id = ?", (user_id,)
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
 
-            code = self._generate_code()
-            while conn.execute(
-                "SELECT 1 FROM users WHERE link_code = ?", (code,)
-            ).fetchone():
-                code = self._generate_code()
+    async def get_user_by_token(self, token: str) -> dict | None:
+        cursor = await self.db.execute(
+            "SELECT * FROM users WHERE link_token = ?", (token,)
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
 
-            conn.execute(
-                """
-                INSERT INTO users (user_id, full_name, username, link_code)
-                VALUES (?, ?, ?, ?)
-                """,
-                (user_id, full_name, username, code),
-            )
-            row = conn.execute(
-                "SELECT * FROM users WHERE user_id = ?", (user_id,)
-            ).fetchone()
-            return dict(row)
+    async def reset_link(self, user_id: int) -> str:
+        token = _new_token()
+        await self.db.execute(
+            "UPDATE users SET link_token = ? WHERE user_id = ?", (token, user_id)
+        )
+        await self.db.commit()
+        return token
 
-    def get_user(self, user_id: int) -> dict[str, Any] | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM users WHERE user_id = ?", (user_id,)
-            ).fetchone()
-            return dict(row) if row else None
+    async def set_receiving(self, user_id: int, value: bool) -> None:
+        await self.db.execute(
+            "UPDATE users SET is_receiving = ? WHERE user_id = ?",
+            (1 if value else 0, user_id),
+        )
+        await self.db.commit()
 
-    def get_user_by_code(self, link_code: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM users WHERE link_code = ?", (link_code,)
-            ).fetchone()
-            return dict(row) if row else None
+    async def set_welcome_text(self, user_id: int, text: str | None) -> None:
+        await self.db.execute(
+            "UPDATE users SET welcome_text = ? WHERE user_id = ?", (text, user_id)
+        )
+        await self.db.commit()
 
-    def regenerate_link_code(self, user_id: int) -> str:
-        with self._connect() as conn:
-            code = self._generate_code()
-            while conn.execute(
-                "SELECT 1 FROM users WHERE link_code = ?", (code,)
-            ).fetchone():
-                code = self._generate_code()
-            conn.execute(
-                "UPDATE users SET link_code = ? WHERE user_id = ?", (code, user_id)
-            )
-            return code
+    async def set_permission(self, user_id: int, level: int) -> None:
+        """تنظیم سطح دسترسی کاربر: 0 ناشناس | 1 مشاهده هویت | 2 مشخصات کامل"""
+        await self.db.execute(
+            "UPDATE users SET permission_level = ? WHERE user_id = ?",
+            (level, user_id),
+        )
+        await self.db.commit()
 
-    def toggle_accepting(self, user_id: int) -> bool:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT is_accepting FROM users WHERE user_id = ?", (user_id,)
-            ).fetchone()
-            new_val = 0 if (row and row["is_accepting"]) else 1
-            conn.execute(
-                "UPDATE users SET is_accepting = ? WHERE user_id = ?",
-                (new_val, user_id),
-            )
-            return bool(new_val)
+    async def set_banned(self, user_id: int, value: bool) -> None:
+        await self.db.execute(
+            "UPDATE users SET is_banned = ? WHERE user_id = ?",
+            (1 if value else 0, user_id),
+        )
+        await self.db.commit()
 
-    def set_custom_bio(self, user_id: int, bio: str) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                "UPDATE users SET custom_bio = ? WHERE user_id = ?",
-                (bio.strip()[:200], user_id),
-            )
+    # ------------------------------------------------------------------
+    # مسدود کردن کاربران
+    # ------------------------------------------------------------------
+    async def is_blocked(self, blocker_id: int, blocked_id: int) -> bool:
+        cursor = await self.db.execute(
+            "SELECT 1 FROM blocked WHERE blocker_id = ? AND blocked_id = ?",
+            (blocker_id, blocked_id),
+        )
+        return await cursor.fetchone() is not None
 
-    def save_message(
-        self,
-        sender_id: int,
-        receiver_id: int,
-        msg_type: str = "text",
-        reply_to_msg_id: int | None = None,
-    ) -> int:
-        with self._connect() as conn:
-            cursor = conn.execute(
-                """
-                INSERT INTO messages (sender_id, receiver_id, reply_to_msg_id, msg_type)
-                VALUES (?, ?, ?, ?)
-                """,
-                (sender_id, receiver_id, reply_to_msg_id, msg_type),
-            )
-            return int(cursor.lastrowid)
+    async def block_user(self, blocker_id: int, blocked_id: int) -> None:
+        await self.db.execute(
+            "INSERT OR IGNORE INTO blocked (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)",
+            (blocker_id, blocked_id, _now()),
+        )
+        await self.db.commit()
 
-    def get_message(self, msg_id: int) -> dict[str, Any] | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM messages WHERE id = ?", (msg_id,)
-            ).fetchone()
-            return dict(row) if row else None
+    async def unblock_user(self, blocker_id: int, blocked_id: int) -> None:
+        await self.db.execute(
+            "DELETE FROM blocked WHERE blocker_id = ? AND blocked_id = ?",
+            (blocker_id, blocked_id),
+        )
+        await self.db.commit()
 
-    def block_user(self, blocker_id: int, blocked_id: int) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO blocks (blocker_id, blocked_id)
-                VALUES (?, ?)
-                """,
-                (blocker_id, blocked_id),
-            )
+    async def unblock_all(self, blocker_id: int) -> int:
+        cursor = await self.db.execute(
+            "SELECT COUNT(*) AS c FROM blocked WHERE blocker_id = ?", (blocker_id,)
+        )
+        count = (await cursor.fetchone())["c"]
+        await self.db.execute(
+            "DELETE FROM blocked WHERE blocker_id = ?", (blocker_id,)
+        )
+        await self.db.commit()
+        return count
 
-    def is_blocked(self, blocker_id: int, blocked_id: int) -> bool:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = ?",
-                (blocker_id, blocked_id),
-            ).fetchone()
-            return row is not None
+    # ------------------------------------------------------------------
+    # پیام‌ها
+    # ------------------------------------------------------------------
+    async def log_message(self, sender_id: int, receiver_id: int, message_type: str) -> None:
+        await self.db.execute(
+            "INSERT INTO messages (sender_id, receiver_id, message_type, created_at) VALUES (?, ?, ?, ?)",
+            (sender_id, receiver_id, message_type, _now()),
+        )
+        await self.db.commit()
 
-    def unblock_all(self, blocker_id: int) -> int:
-        with self._connect() as conn:
-            cursor = conn.execute(
-                "DELETE FROM blocks WHERE blocker_id = ?", (blocker_id,)
-            )
-            return cursor.rowcount
+    async def message_exists(self, sender_id: int, receiver_id: int) -> bool:
+        """بررسی اینکه آیا این دو کاربر قبلاً به هم پیام داده‌اند (ضد سوءاستفاده از دکمه‌ها)"""
+        cursor = await self.db.execute(
+            "SELECT 1 FROM messages WHERE sender_id = ? AND receiver_id = ? LIMIT 1",
+            (sender_id, receiver_id),
+        )
+        return await cursor.fetchone() is not None
 
-    def get_user_stats(self, user_id: int) -> dict[str, int]:
-        with self._connect() as conn:
-            received = conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE receiver_id = ?", (user_id,)
-            ).fetchone()[0]
-            sent = conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE sender_id = ?", (user_id,)
-            ).fetchone()[0]
-            blocked = conn.execute(
-                "SELECT COUNT(*) FROM blocks WHERE blocker_id = ?", (user_id,)
-            ).fetchone()[0]
-            return {
-                "received": received,
-                "sent": sent,
-                "blocked": blocked,
-            }
+    # ------------------------------------------------------------------
+    # آمار
+    # ------------------------------------------------------------------
+    async def get_user_stats(self, user_id: int) -> dict:
+        cursor = await self.db.execute(
+            "SELECT COUNT(*) AS c FROM messages WHERE receiver_id = ?", (user_id,)
+        )
+        received = (await cursor.fetchone())["c"]
+        cursor = await self.db.execute(
+            "SELECT COUNT(*) AS c FROM messages WHERE sender_id = ?", (user_id,)
+        )
+        sent = (await cursor.fetchone())["c"]
+        cursor = await self.db.execute(
+            "SELECT COUNT(*) AS c FROM blocked WHERE blocker_id = ?", (user_id,)
+        )
+        blocked = (await cursor.fetchone())["c"]
+        return {"received": received, "sent": sent, "blocked": blocked}
 
-    def get_global_stats(self) -> dict[str, int]:
-        with self._connect() as conn:
-            users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-            messages = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-            return {"users": users, "messages": messages}
+    async def get_global_stats(self) -> dict:
+        cursor = await self.db.execute("SELECT COUNT(*) AS c FROM users")
+        users = (await cursor.fetchone())["c"]
+        cursor = await self.db.execute("SELECT COUNT(*) AS c FROM messages")
+        messages = (await cursor.fetchone())["c"]
+        return {"users": users, "messages": messages}
+
+    async def get_users_page(self, page: int, per_page: int = 10) -> tuple[list, int]:
+        cursor = await self.db.execute("SELECT COUNT(*) AS c FROM users")
+        total = (await cursor.fetchone())["c"]
+        offset = page * per_page
+        cursor = await self.db.execute(
+            "SELECT * FROM users ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            (per_page, offset),
+        )
+        rows = await cursor.fetchall()
+        return [dict(r) for r in rows], total
+
+    async def get_all_user_ids(self) -> list[int]:
+        cursor = await self.db.execute("SELECT user_id FROM users")
+        rows = await cursor.fetchall()
+        return [r["user_id"] for r in rows]
