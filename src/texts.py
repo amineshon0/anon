@@ -155,3 +155,50 @@ PERMISSION_DESCRIPTIONS = {
     1: "از این به بعد می‌توانید هویت افرادی که به شما پیام می‌دهند را ببینید.",
     2: "از این به بعد می‌توانید مشخصات کامل افرادی که به شما پیام می‌دهند را مشاهده کنید.",
 }
+
+# گزارش‌گیری برای ادمین‌ها
+REPORT_MESSAGE_HEADER = """📨 <b>گزارش پیام جدید</b>
+
+👤 <b>از:</b> {sender_name}
+🆔 <b>آیدی فرستنده:</b> <code>{sender_id}</code>
+👥 <b>به:</b> {receiver_name}
+🆔 <b>آیدی گیرنده:</b> <code>{receiver_id}</code>
+{reply_line}"""
+
+REPORT_FIRST_USER = """🆕 <b>اولین پیام کاربر</b>
+
+<blockquote>
+👤 نام: {name}
+📛 یوزرنیم: {username}
+🆔 آیدی: <code>{user_id}</code>
+🔗 ارتباط مستقیم: {contact}
+🌐 زبان: {language}
+📅 تاریخ عضویت: {created_at}
+🕐 آخرین فعالیت: {last_seen}
+📩 پیام‌های دریافتی: {received}
+📤 پیام‌های ارسالی: {sent}
+🔐 سطح دسترسی: {permission}
+🚫 وضعیت: {status}
+</blockquote>"""
+
+REPORT_NEW_USER = """🆕 <b>کاربر جدید ثبت شد</b>
+
+<blockquote>
+👤 نام: {name}
+📛 یوزرنیم: {username}
+🆔 آیدی: <code>{user_id}</code>
+🔗 ارتباط مستقیم: {contact}
+🌐 زبان: {language}
+</blockquote>"""
+
+REPORT_LINK_RESET = "🔄 <b>ریست لینک</b>\n👤 {name} (<code>{user_id}</code>) لینک ناشناس خود را ریست کرد."
+REPORT_RECEIVING = "⚙️ <b>تغییر تنظیمات</b>\n👤 {name} (<code>{user_id}</code>) دریافت پیام را {state} کرد."
+REPORT_WELCOME_SET = "✍️ <b>متن خوش‌آمدگویی</b>\n👤 {name} (<code>{user_id}</code>) متن خوش‌آمدگویی لینک خود را تغییر داد:\n<blockquote>{text}</blockquote>"
+REPORT_WELCOME_DEL = "🗑 <b>متن خوش‌آمدگویی</b>\n👤 {name} (<code>{user_id}</code>) متن خوش‌آمدگویی خود را حذف کرد."
+REPORT_UNBLOCK_ALL = "✅ <b>رفع مسدودیت</b>\n👤 {name} (<code>{user_id}</code>) همه کاربران مسدود شده ({count} نفر) را رفع مسدودیت کرد."
+REPORT_BLOCK = "🚫 <b>مسدود کردن</b>\n👤 {name} (<code>{user_id}</code>) کاربر {target_name} (<code>{target_id}</code>) را مسدود کرد."
+REPORT_PERMISSION = "🔐 <b>تغییر دسترسی</b>\n👤 {name} (<code>{user_id}</code>) سطح دسترسی کاربر {target_name} (<code>{target_id}</code>) به «{permission}» تغییر کرد."
+REPORT_BAN = "🚫 <b>مسدود شدن کاربر</b>\n👤 {name} (<code>{user_id}</code>) کاربر {target_name} (<code>{target_id}</code>) را مسدود کرد."
+REPORT_UNBAN = "✅ <b>رفع مسدودیت کاربر</b>\n👤 {name} (<code>{user_id}</code>) کاربر {target_name} (<code>{target_id}</code>) را رفع مسدودیت کرد."
+REPORTING_ON = "روشن 🟢"
+REPORTING_OFF = "خاموش 🔴"

@@ -31,6 +31,7 @@ class Database:
         await self.db.execute("PRAGMA journal_mode=WAL")
         await self.db.execute("PRAGMA foreign_keys=ON")
         await self._create_tables()
+        await self._migrate()
         await self.db.commit()
 
     async def close(self) -> None:
@@ -51,6 +52,7 @@ class Database:
                 welcome_text TEXT,
                 permission_level INTEGER NOT NULL DEFAULT 0,
                 is_banned INTEGER NOT NULL DEFAULT 0,
+                first_reported INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 last_seen TEXT
             );
@@ -67,8 +69,22 @@ class Database:
                 message_type TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             """
         )
+
+    async def _migrate(self) -> None:
+        """مهاجرت دیتابیس‌های قدیمی (افزودن ستون‌های جدید)"""
+        try:
+            await self.db.execute(
+                "ALTER TABLE users ADD COLUMN first_reported INTEGER NOT NULL DEFAULT 0"
+            )
+            await self.db.commit()
+        except Exception:
+            pass  # ستون از قبل وجود دارد
 
     # ------------------------------------------------------------------
     # کاربران
@@ -243,3 +259,27 @@ class Database:
         cursor = await self.db.execute("SELECT user_id FROM users")
         rows = await cursor.fetchall()
         return [r["user_id"] for r in rows]
+
+    # ------------------------------------------------------------------
+    # تنظیمات سراسری ربات (مثل گزارش‌گیری)
+    # ------------------------------------------------------------------
+    async def get_setting(self, key: str, default: str = "0") -> str:
+        cursor = await self.db.execute(
+            "SELECT value FROM bot_settings WHERE key = ?", (key,)
+        )
+        row = await cursor.fetchone()
+        return row["value"] if row else default
+
+    async def set_setting(self, key: str, value: str) -> None:
+        await self.db.execute(
+            "INSERT INTO bot_settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        await self.db.commit()
+
+    async def set_first_reported(self, user_id: int) -> None:
+        await self.db.execute(
+            "UPDATE users SET first_reported = 1 WHERE user_id = ?", (user_id,)
+        )
+        await self.db.commit()

@@ -85,10 +85,20 @@ def confirm_block_keyboard(sender_id: int) -> InlineKeyboardMarkup:
     ])
 
 
-def admin_keyboard() -> InlineKeyboardMarkup:
+def report_user_action_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    """دکمه شیشه‌ای زیر گزارش‌ها برای مدیریت سریع دسترسی کاربر"""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⚙️ مدیریت و تغییر دسترسی این کاربر", callback_data=f"admin:user:{user_id}")],
+    ])
+
+
+def admin_keyboard(reporting_enabled: bool = False) -> InlineKeyboardMarkup:
+    reporting_text = "📡 گزارش‌گیری: روشن 🟢" if reporting_enabled else "📡 گزارش‌گیری: خاموش 🔴"
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📊 آمار کلی", callback_data="admin:stats")],
         [InlineKeyboardButton("👥 لیست کاربران", callback_data="admin:users:0")],
+        [InlineKeyboardButton("🔍 مدیریت کاربر با آیدی عددی", callback_data="admin:find_user")],
+        [InlineKeyboardButton(reporting_text, callback_data="admin:reporting")],
         [InlineKeyboardButton("📢 پیام همگانی", callback_data="admin:broadcast")],
         [InlineKeyboardButton("🏠 بازگشت", callback_data="back:main")],
     ])

@@ -28,7 +28,7 @@ from telegram.ext import (
     filters,
 )
 
-from config import BOT_TOKEN, DATABASE_PATH, PORT, is_admin
+from config import ADMIN_IDS, BOT_TOKEN, DATABASE_PATH, PORT, is_admin
 from database import Database
 from keyboards import (
     BTN_ADMIN,
@@ -47,6 +47,7 @@ from keyboards import (
     link_keyboard,
     main_keyboard,
     message_actions_keyboard,
+    report_user_action_keyboard,
     settings_keyboard,
 )
 from texts import (
@@ -88,6 +89,20 @@ from texts import (
     RECEIVING_ON,
     REPLY_HEADER,
     REPLY_PROMPT,
+    REPORT_BAN,
+    REPORT_BLOCK,
+    REPORT_FIRST_USER,
+    REPORT_LINK_RESET,
+    REPORT_MESSAGE_HEADER,
+    REPORT_NEW_USER,
+    REPORT_PERMISSION,
+    REPORT_RECEIVING,
+    REPORT_UNBAN,
+    REPORT_UNBLOCK_ALL,
+    REPORT_WELCOME_DEL,
+    REPORT_WELCOME_SET,
+    REPORTING_OFF,
+    REPORTING_ON,
     SENDER_INFO,
     SETTINGS_TEXT,
     START_TEXT,
@@ -283,8 +298,100 @@ async def forward_message(context, sender_row, receiver_row, message, is_reply=F
 
 
 def clear_states(context) -> None:
-    for key in ("target_user_id", "reply_to", "editing_welcome", "broadcasting"):
+    for key in ("target_user_id", "reply_to", "editing_welcome", "broadcasting", "finding_user"):
         context.user_data.pop(key, None)
+
+
+# ---------------------------------------------------------------------------
+# گزارش‌گیری برای ادمین‌ها (قابل روشن/خاموش کردن از پنل مدیریت)
+# ---------------------------------------------------------------------------
+async def is_reporting_enabled() -> bool:
+    return (await db.get_setting("reporting_enabled", "0")) == "1"
+
+
+def contact_link(user_row: dict) -> str:
+    """لینک ارتباط مستقیم با کاربر"""
+    if user_row.get("username"):
+        return f'<a href="https://t.me/{user_row["username"]}">@{user_row["username"]}</a>'
+    return f'<a href="tg://user?id={user_row["user_id"]}">شروع چت مستقیم</a>'
+
+
+async def report_to_admins(context, text: str, user_id: int | None = None) -> None:
+    """ارسال گزارش متنی به همه ادمین‌ها (اگر گزارش‌گیری روشن باشد)"""
+    if not await is_reporting_enabled():
+        return
+    kb = report_user_action_keyboard(user_id) if user_id else None
+    for admin_id in ADMIN_IDS:
+        try:
+            await context.bot.send_message(
+                chat_id=admin_id, text=text, parse_mode=ParseMode.HTML, reply_markup=kb
+            )
+        except Exception:
+            pass
+
+
+async def report_message(context, sender_row, receiver_row, message, is_reply) -> None:
+    """گزارش پیام کاربر به ادمین‌ها: مشخصات فرستنده و گیرنده + دکمه مدیریت + کپی خود پیام"""
+    if not await is_reporting_enabled():
+        return
+    header = REPORT_MESSAGE_HEADER.format(
+        sender_name=esc(full_name(sender_row)),
+        sender_id=sender_row["user_id"],
+        receiver_name=esc(full_name(receiver_row)),
+        receiver_id=receiver_row["user_id"],
+        reply_line="↩️ <b>نوع:</b> پاسخ به پیام" if is_reply else "↩️ <b>نوع:</b> پیام از طریق لینک",
+    )
+    kb = report_user_action_keyboard(sender_row["user_id"])
+    for admin_id in ADMIN_IDS:
+        try:
+            await context.bot.send_message(
+                chat_id=admin_id, text=header, parse_mode=ParseMode.HTML, reply_markup=kb
+            )
+            await message.copy(chat_id=admin_id)
+        except Exception:
+            pass
+
+
+async def report_first_message(context, sender_row) -> None:
+    """گزارش اولین پیام کاربر: مشخصات کامل + عکس پروفایل + لینک ارتباط مستقیم + دکمه مدیریت"""
+    if not await is_reporting_enabled():
+        return
+    stats = await db.get_user_stats(sender_row["user_id"])
+    text = REPORT_FIRST_USER.format(
+        name=esc(full_name(sender_row)),
+        username=f"@{sender_row['username']}" if sender_row.get("username") else "—",
+        user_id=sender_row["user_id"],
+        contact=contact_link(sender_row),
+        language=sender_row.get("language_code") or "—",
+        created_at=sender_row["created_at"],
+        last_seen=sender_row.get("last_seen") or "—",
+        received=stats["received"],
+        sent=stats["sent"],
+        permission=PERMISSION_NAMES.get(sender_row["permission_level"], "بدون دسترسی"),
+        status="🚫 مسدود" if sender_row["is_banned"] else "✅ فعال",
+    )
+    kb = report_user_action_keyboard(sender_row["user_id"])
+    # عکس پروفایل کاربر
+    photo_id = None
+    try:
+        photos = await context.bot.get_user_profile_photos(sender_row["user_id"], limit=1)
+        if photos.photos:
+            photo_id = photos.photos[0][-1].file_id
+    except Exception:
+        pass
+    for admin_id in ADMIN_IDS:
+        try:
+            if photo_id:
+                await context.bot.send_photo(
+                    chat_id=admin_id, photo=photo_id, caption=text, parse_mode=ParseMode.HTML, reply_markup=kb
+                )
+            else:
+                await context.bot.send_message(
+                    chat_id=admin_id, text=text, parse_mode=ParseMode.HTML, reply_markup=kb
+                )
+        except Exception:
+            pass
+    await db.set_first_reported(sender_row["user_id"])
 
 
 async def deliver(update, context, target_id: int, is_reply: bool) -> None:
@@ -315,6 +422,10 @@ async def deliver(update, context, target_id: int, is_reply: bool) -> None:
 
     ok = await forward_message(context, sender_row, receiver_row, message, is_reply=is_reply)
     if ok:
+        # گزارش‌گیری برای ادمین‌ها: اولین پیام کاربر + کپی پیام
+        if not sender_row.get("first_reported"):
+            await report_first_message(context, sender_row)
+        await report_message(context, sender_row, receiver_row, message, is_reply)
         await message.reply_text(MESSAGE_SENT)
     else:
         await message.reply_text(ERR_SEND_FAILED)
@@ -368,12 +479,20 @@ async def show_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def show_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text(NO_ACCESS)
+    uid = update.effective_user.id
+    if not is_admin(uid):
+        msg = f"⛔️ شما دسترسی به پنل مدیریت ندارید.\n\n🆔 <b>آیدی عددی شما:</b> <code>{uid}</code>\n<i>برای دسترسی، این آیدی را در متغیر ADMIN_IDS تنظیم کنید.</i>"
+        if update.callback_query:
+            await update.callback_query.answer(NO_ACCESS, show_alert=True)
+        else:
+            await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
         return
-    await update.message.reply_text(
-        ADMIN_MENU_TEXT, parse_mode=ParseMode.HTML, reply_markup=admin_keyboard()
-    )
+    text = ADMIN_MENU_TEXT
+    markup = admin_keyboard(await is_reporting_enabled())
+    if update.callback_query:
+        await update.callback_query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+    else:
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
 
 BUTTON_ACTIONS = {
@@ -390,8 +509,23 @@ BUTTON_ACTIONS = {
 # ---------------------------------------------------------------------------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
+    is_new_user = await db.get_user_by_id(user.id) is None
     user_row = await db.get_or_create_user(user)
     keyboard = main_keyboard(is_admin(user.id))
+
+    if is_new_user:
+        # گزارش ثبت کاربر جدید به ادمین‌ها با دکمه مدیریت
+        await report_to_admins(
+            context,
+            REPORT_NEW_USER.format(
+                name=esc(full_name(user_row)),
+                username=f"@{user_row['username']}" if user_row.get("username") else "—",
+                user_id=user_row["user_id"],
+                contact=contact_link(user_row),
+                language=user_row.get("language_code") or "—",
+            ),
+            user_id=user_row["user_id"],
+        )
 
     # ورود از طریق لینک اختصاصی کاربر دیگر: /start <token>
     if context.args:
@@ -447,6 +581,15 @@ async def content_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         await db.set_welcome_text(update.effective_user.id, message.text)
         user_data.pop("editing_welcome", None)
+        actor = await db.get_user_by_id(update.effective_user.id)
+        await report_to_admins(
+            context,
+            REPORT_WELCOME_SET.format(
+                name=esc(full_name(actor)),
+                user_id=actor["user_id"],
+                text=esc(message.text),
+            ),
+        )
         await message.reply_text(WELCOME_SET_OK)
         return
 
@@ -454,6 +597,37 @@ async def content_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if user_data.get("broadcasting"):
         user_data.pop("broadcasting", None)
         await broadcast_to_all(update, context, message)
+        return
+
+    # حالت جستجوی کاربر با آیدی عددی (فقط ادمین)
+    if user_data.get("finding_user"):
+        user_data.pop("finding_user", None)
+        raw = (message.text or "").strip()
+        if not raw.isdigit():
+            await message.reply_text("⚠️ لطفاً فقط یک آیدی عددی معتبر ارسال کنید (مثال: <code>123456789</code>).", parse_mode=ParseMode.HTML)
+            return
+        target_id = int(raw)
+        target = await db.get_user_by_id(target_id)
+        if not target:
+            await message.reply_text(f"❌ کاربری با آیدی عددی <code>{target_id}</code> در دیتابیس یافت نشد.", parse_mode=ParseMode.HTML)
+            return
+        stats = await db.get_user_stats(target_id)
+        await message.reply_text(
+            USER_DETAIL_TEXT.format(
+                user_id=target["user_id"],
+                name=esc(full_name(target)),
+                username=f"@{target['username']}" if target["username"] else "—",
+                language=target["language_code"] or "—",
+                created_at=target["created_at"],
+                last_seen=target["last_seen"] or "—",
+                received=stats["received"],
+                sent=stats["sent"],
+                permission=PERMISSION_NAMES.get(target["permission_level"], "بدون دسترسی"),
+                status="🚫 مسدود" if target["is_banned"] else "✅ فعال",
+            ),
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_user_keyboard(target_id, bool(target["is_banned"])),
+        )
         return
 
     # دکمه‌های کیبورد دائمی پایین صفحه
@@ -518,6 +692,17 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if data.startswith("block_confirm:"):
         sender_id = int(data.split(":")[1])
         await db.block_user(user_id, sender_id)
+        actor = await db.get_user_by_id(user_id)
+        target = await db.get_user_by_id(sender_id)
+        await report_to_admins(
+            context,
+            REPORT_BLOCK.format(
+                name=esc(full_name(actor)),
+                user_id=user_id,
+                target_name=esc(full_name(target)) if target else "—",
+                target_id=sender_id,
+            ),
+        )
         await query.edit_message_text(BLOCKED_OK)
         return
 
@@ -596,6 +781,14 @@ async def handle_settings_callback(update, context, data) -> None:
     if data == "settings:toggle":
         new_value = not bool(user_row["is_receiving"])
         await db.set_receiving(user_id, new_value)
+        await report_to_admins(
+            context,
+            REPORT_RECEIVING.format(
+                name=esc(full_name(user_row)),
+                user_id=user_id,
+                state="روشن" if new_value else "خاموش",
+            ),
+        )
         await query.edit_message_text(
             SETTINGS_TEXT.format(
                 receiving=RECEIVING_ON if new_value else RECEIVING_OFF,
@@ -613,6 +806,10 @@ async def handle_settings_callback(update, context, data) -> None:
 
     if data == "settings:welcome_del":
         await db.set_welcome_text(user_id, None)
+        await report_to_admins(
+            context,
+            REPORT_WELCOME_DEL.format(name=esc(full_name(user_row)), user_id=user_id),
+        )
         await query.edit_message_text(WELCOME_DELETED_OK)
         return
 
@@ -626,6 +823,10 @@ async def handle_settings_callback(update, context, data) -> None:
 
     if data == "settings:unblock_all_confirm":
         count = await db.unblock_all(user_id)
+        await report_to_admins(
+            context,
+            REPORT_UNBLOCK_ALL.format(name=esc(full_name(user_row)), user_id=user_id, count=count),
+        )
         await query.edit_message_text(UNBLOCKED_ALL_OK.format(count=count))
         return
 
@@ -640,6 +841,11 @@ async def handle_link_callback(update, context, data) -> None:
 
     if data == "link:reset_confirm":
         token = await db.reset_link(user_id)
+        actor = await db.get_user_by_id(user_id)
+        await report_to_admins(
+            context,
+            REPORT_LINK_RESET.format(name=esc(full_name(actor)), user_id=user_id),
+        )
         await query.edit_message_text(
             LINK_RESET_OK.format(link=make_link(token)),
             parse_mode=ParseMode.HTML,
@@ -657,7 +863,9 @@ async def handle_admin_callback(update, context, data) -> None:
 
     if data == "admin:menu":
         await query.edit_message_text(
-            ADMIN_MENU_TEXT, parse_mode=ParseMode.HTML, reply_markup=admin_keyboard()
+            ADMIN_MENU_TEXT,
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_keyboard(await is_reporting_enabled()),
         )
         return
 
@@ -666,7 +874,30 @@ async def handle_admin_callback(update, context, data) -> None:
         await query.edit_message_text(
             ADMIN_STATS_TEXT.format(users=stats["users"], messages=stats["messages"]),
             parse_mode=ParseMode.HTML,
-            reply_markup=admin_keyboard(),
+            reply_markup=admin_keyboard(await is_reporting_enabled()),
+        )
+        return
+
+    if data == "admin:find_user":
+        context.user_data["finding_user"] = True
+        await query.message.reply_text(
+            "🔍 لطفاً <b>آیدی عددی کاربر</b> (مثلاً <code>123456789</code>) را ارسال کنید:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=cancel_keyboard(),
+        )
+        return
+
+    if data == "admin:reporting":
+        current = await db.get_setting("reporting_enabled", "0")
+        new_value = "0" if current == "1" else "1"
+        await db.set_setting("reporting_enabled", new_value)
+        await query.answer(
+            "📡 گزارش‌گیری روشن شد" if new_value == "1" else "📡 گزارش‌گیری خاموش شد"
+        )
+        await query.edit_message_text(
+            ADMIN_MENU_TEXT,
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_keyboard(new_value == "1"),
         )
         return
 
@@ -713,6 +944,18 @@ async def handle_admin_callback(update, context, data) -> None:
         level = int(level)
         target_id = int(target_id)
         await db.set_permission(target_id, level)
+        actor = await db.get_user_by_id(user_id)
+        target = await db.get_user_by_id(target_id)
+        await report_to_admins(
+            context,
+            REPORT_PERMISSION.format(
+                name=esc(full_name(actor)),
+                user_id=user_id,
+                target_name=esc(full_name(target)) if target else "—",
+                target_id=target_id,
+                permission=PERMISSION_NAMES[level],
+            ),
+        )
         # اطلاع‌رسانی به کاربر
         try:
             if level == 0:
@@ -736,6 +979,17 @@ async def handle_admin_callback(update, context, data) -> None:
     if data.startswith("admin:ban:"):
         target_id = int(data.split(":")[-1])
         await db.set_banned(target_id, True)
+        actor = await db.get_user_by_id(user_id)
+        target = await db.get_user_by_id(target_id)
+        await report_to_admins(
+            context,
+            REPORT_BAN.format(
+                name=esc(full_name(actor)),
+                user_id=user_id,
+                target_name=esc(full_name(target)) if target else "—",
+                target_id=target_id,
+            ),
+        )
         await query.answer(BAN_OK)
         await handle_admin_callback(update, context, f"admin:user:{target_id}")
         return
@@ -743,6 +997,17 @@ async def handle_admin_callback(update, context, data) -> None:
     if data.startswith("admin:unban:"):
         target_id = int(data.split(":")[-1])
         await db.set_banned(target_id, False)
+        actor = await db.get_user_by_id(user_id)
+        target = await db.get_user_by_id(target_id)
+        await report_to_admins(
+            context,
+            REPORT_UNBAN.format(
+                name=esc(full_name(actor)),
+                user_id=user_id,
+                target_name=esc(full_name(target)) if target else "—",
+                target_id=target_id,
+            ),
+        )
         await query.answer(UNBAN_OK)
         await handle_admin_callback(update, context, f"admin:user:{target_id}")
         return
@@ -780,6 +1045,7 @@ def main() -> None:
     )
 
     application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("admin", show_admin_menu))
     application.add_handler(MessageHandler(filters.COMMAND, unknown_command))
     application.add_handler(CallbackQueryHandler(callback_handler))
     application.add_handler(
