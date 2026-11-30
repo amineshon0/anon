@@ -108,9 +108,18 @@ def admin_keyboard(reporting_enabled: bool = False) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("📊 آمار کلی", callback_data="admin:stats")],
         [InlineKeyboardButton("👥 لیست کاربران", callback_data="admin:users:0")],
         [InlineKeyboardButton("🔍 مدیریت کاربر با آیدی عددی", callback_data="admin:find_user")],
+        [InlineKeyboardButton("📦 دریافت فایل بک‌آپ (پشتیبان)", callback_data="admin:backup_export")],
         [InlineKeyboardButton(reporting_text, callback_data="admin:reporting")],
         [InlineKeyboardButton("📢 پیام همگانی", callback_data="admin:broadcast")],
         [InlineKeyboardButton("🏠 بازگشت", callback_data="back:main")],
+    ])
+
+
+def confirm_restore_keyboard() -> InlineKeyboardMarkup:
+    """کیبورد تأیید بازیابی دیتابیس از فایل بک‌آپ"""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ بله، بازیابی کن", callback_data="admin:backup_restore_confirm")],
+        [InlineKeyboardButton("❌ انصراف", callback_data="cancel")],
     ])
 
 

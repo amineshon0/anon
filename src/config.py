@@ -31,6 +31,12 @@ PORT = int(os.getenv("PORT", "10000"))
 # مسیر دیتابیس SQLite
 DATABASE_PATH = os.getenv("DATABASE_PATH", "data/bot.db")
 
+# کلید مخفی برای تولید توکن‌های پایدار و قطعی لینک ناشناس (تغییرناپذیر در ری‌استارت)
+TOKEN_SECRET = os.getenv("TOKEN_SECRET", "telegram_anon_bot_secure_secret_key_2026")
+
+# آدرس عمومی سرور در Render (برای پینگ خودکار و بیدار نگه‌داشتن)
+RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip()
+
 
 def is_admin(user_id: int) -> bool:
     """بررسی ادمین بودن کاربر"""

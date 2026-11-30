@@ -14,10 +14,13 @@
 """
 import asyncio
 import html
+import io
+import json
 import logging
 import os
 import sys
 import threading
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 # تضمین قرارگیری مسیر پوشه src و ریشه پروژه در sys.path
@@ -39,7 +42,7 @@ from telegram.ext import (
     filters,
 )
 
-from config import ADMIN_IDS, BOT_TOKEN, DATABASE_PATH, PORT, is_admin
+from config import ADMIN_IDS, BOT_TOKEN, DATABASE_PATH, PORT, RENDER_EXTERNAL_URL, is_admin
 from database import Database
 from keyboards import (
     BTN_ADMIN,
@@ -56,6 +59,7 @@ from keyboards import (
     cancel_keyboard,
     confirm_block_keyboard,
     confirm_reset_keyboard,
+    confirm_restore_keyboard,
     confirm_unblock_all_keyboard,
     link_keyboard,
     main_keyboard,
@@ -69,6 +73,11 @@ from texts import (
     ADMIN_STATS_TEXT,
     ANON_HEADER,
     ASK_MESSAGE_TEXT,
+    BACKUP_AUTO_CAPTION,
+    BACKUP_CONFIRM_PROMPT,
+    BACKUP_INVALID_FILE,
+    BACKUP_MANUAL_CAPTION,
+    BACKUP_RESTORE_DONE,
     BAN_OK,
     BLOCKED_OK,
     BROADCAST_DONE,
@@ -158,12 +167,86 @@ def start_health_server(port: int) -> None:
             self.end_headers()
             self.wfile.write(b"OK")
 
+        def do_HEAD(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+
         def log_message(self, *args):
             pass
 
     server = HTTPServer(("0.0.0.0", port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     logger.info("Healthcheck server started on port %s", port)
+
+
+def start_keep_alive(url: str, interval: int = 600) -> None:
+    """پینگ دوره‌ای سرور برای جلوگیری از به خواب رفتن رندر در پلن رایگان"""
+    if not url:
+        return
+
+    def _ping():
+        import time
+        import urllib.request
+        logger.info("Keep-Alive self-pinger active for: %s", url)
+        while True:
+            time.sleep(interval)
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "BotKeepAlive/1.0"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    logger.info("Keep-Alive ping response: %d", resp.status)
+            except Exception as exc:
+                logger.debug("Keep-Alive ping note: %s", exc)
+
+    thread = threading.Thread(target=_ping, daemon=True)
+    thread.start()
+
+
+# ---------------------------------------------------------------------------
+# پشتیبان‌گیری و ارسال خودکار ۳ بار در روز
+# ---------------------------------------------------------------------------
+async def send_backup_file(bot_or_ctx, chat_id: int, caption_template: str) -> bool:
+    """ساخت فایل بک‌آپ متنی JSON و ارسال به عنوان فایل سند به ادمین"""
+    try:
+        bot = getattr(bot_or_ctx, "bot", bot_or_ctx)
+        data = await db.export_backup_data()
+        json_bytes = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        now_str = datetime.now().strftime("%Y%m%d_%H%M")
+        filename = f"backup_bot_{now_str}.json"
+        caption = caption_template.format(
+            date=data["exported_at"],
+            users=len(data["users"]),
+            messages=len(data["messages"]),
+        )
+        bio = io.BytesIO(json_bytes)
+        bio.name = filename
+        await bot.send_document(
+            chat_id=chat_id,
+            document=bio,
+            filename=filename,
+            caption=caption,
+            parse_mode=ParseMode.HTML,
+        )
+        return True
+    except Exception as exc:
+        logger.error("Failed to send backup to %s: %s", chat_id, exc)
+        return False
+
+
+def start_auto_backup_loop(application) -> None:
+    """ارسال خودکار فایل بک‌آپ دیتابیس به ادمین‌ها ۳ بار در روز (هر ۸ ساعت)"""
+    async def _loop():
+        # اولین ارسال ۳۰ ثانیه بعد از استارت برای اطمینان ادمین
+        await asyncio.sleep(30)
+        while True:
+            logger.info("Executing scheduled 8-hour database backup...")
+            for admin_id in ADMIN_IDS:
+                await send_backup_file(application.bot, admin_id, BACKUP_AUTO_CAPTION)
+            # خواب ۸ ساعت (۳ بار در شبانه‌روز)
+            await asyncio.sleep(8 * 3600)
+
+    asyncio.create_task(_loop())
+    logger.info("Automatic 8-hour database backup background loop started.")
 
 
 # ---------------------------------------------------------------------------
@@ -336,7 +419,7 @@ async def forward_message(context, sender_row, receiver_row, message, is_reply=F
 
 
 def clear_states(context) -> None:
-    for key in ("target_user_id", "reply_to", "editing_welcome", "broadcasting", "finding_user", "contacting_support", "replying_support"):
+    for key in ("target_user_id", "reply_to", "editing_welcome", "broadcasting", "finding_user", "contacting_support", "replying_support", "pending_backup"):
         context.user_data.pop(key, None)
 
 
@@ -645,6 +728,30 @@ async def content_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     """مدیریت همه پیام‌های محتوایی: متن، عکس، ویس، ویدیو، موزیک، فایل، استیکر، ویدیو دایره‌ای"""
     message = update.message
     user_data = context.user_data
+
+    # دریافت و شناسایی فایل بک‌آپ ارسالی توسط ادمین برای بازیابی دیتابیس
+    if is_admin(update.effective_user.id) and message.document and (message.document.file_name or "").lower().endswith(".json"):
+        try:
+            tg_file = await message.document.get_file()
+            byte_data = await tg_file.download_as_bytearray()
+            backup_dict = json.loads(byte_data.decode("utf-8"))
+            if isinstance(backup_dict, dict) and "users" in backup_dict:
+                user_data["pending_backup"] = backup_dict
+                await message.reply_text(
+                    BACKUP_CONFIRM_PROMPT.format(
+                        date=backup_dict.get("exported_at", "نامشخص"),
+                        users=len(backup_dict.get("users", [])),
+                        blocked=len(backup_dict.get("blocked", [])),
+                        messages=len(backup_dict.get("messages", [])),
+                    ),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=confirm_restore_keyboard(),
+                )
+                return
+        except Exception as exc:
+            logger.warning("Failed to parse admin backup document: %s", exc)
+            await message.reply_text(BACKUP_INVALID_FILE)
+            return
 
     # حالت ویرایش متن خوش‌آمدگویی
     if user_data.get("editing_welcome"):
@@ -1040,6 +1147,30 @@ async def handle_admin_callback(update, context, data) -> None:
         )
         return
 
+    if data == "admin:backup_export":
+        await query.answer("📦 در حال استخراج و ارسال فایل بک‌آپ...")
+        ok = await send_backup_file(context, user_id, BACKUP_MANUAL_CAPTION)
+        if not ok:
+            await query.message.reply_text("❌ خطا در تولید یا ارسال فایل پشتیبان.")
+        return
+
+    if data == "admin:backup_restore_confirm":
+        pending = context.user_data.pop("pending_backup", None)
+        if not pending:
+            await query.edit_message_text("⚠️ داده‌های فایل بک‌آپ منقضی شده‌اند. لطفاً فایل را دوباره بفرستید.")
+            return
+        res = await db.import_backup_data(pending)
+        await query.edit_message_text(
+            BACKUP_RESTORE_DONE.format(
+                users=res["users"],
+                blocked=res["blocked"],
+                settings=res["settings"],
+            ),
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_keyboard(await is_reporting_enabled()),
+        )
+        return
+
     if data.startswith("admin:users:"):
         page = int(data.split(":")[-1])
         per_page = 10
@@ -1167,6 +1298,12 @@ async def post_init(application) -> None:
     me = await application.bot.get_me()
     BOT_USERNAME = me.username
     logger.info("Bot started as @%s", BOT_USERNAME)
+    start_auto_backup_loop(application)
+
+
+async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """مدیریت هوشمند خطاهای تلگرام برای جلوگیری از قطعی و کرش ربات"""
+    logger.error("Unhandled telegram exception: %s", context.error)
 
 
 def main() -> None:
@@ -1182,6 +1319,8 @@ def main() -> None:
 
     # سرور Healthcheck برای Render.com
     start_health_server(PORT)
+    if RENDER_EXTERNAL_URL:
+        start_keep_alive(RENDER_EXTERNAL_URL)
 
     application = (
         Application.builder()
@@ -1201,8 +1340,10 @@ def main() -> None:
         )
     )
 
+    application.add_error_handler(global_error_handler)
+
     logger.info("Bot is running...")
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    application.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 
 if __name__ == "__main__":
